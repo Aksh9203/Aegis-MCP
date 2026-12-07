@@ -93,12 +93,22 @@ func (a Action) IsValid() bool {
 	}
 }
 
+// RedactorConfig configures response-side PII and secret redaction.
+type RedactorConfig struct {
+	Enabled          *bool    `yaml:"enabled,omitempty"`
+	EntropyEnabled   *bool    `yaml:"entropy_enabled,omitempty"`
+	EntropyThreshold float64  `yaml:"entropy_threshold,omitempty"`
+	EntropyMinLength int      `yaml:"entropy_min_length,omitempty"`
+	Allowlist        []string `yaml:"allowlist,omitempty"`
+}
+
 // PolicyConfig represents the top-level declarative YAML policy file.
 type PolicyConfig struct {
 	Version       string          `yaml:"version"`
 	DefaultAction Action          `yaml:"default_action"`
 	SessionLimits SessionLimits   `yaml:"session_limits"`
 	ToolGuard     ToolGuardConfig `yaml:"tool_guard,omitempty"`
+	Redactor      RedactorConfig  `yaml:"redactor,omitempty"`
 	Rules         []Rule          `yaml:"rules"`
 }
 
@@ -238,6 +248,12 @@ func (c *PolicyConfig) Validate() error {
 	}
 	if !c.ToolGuard.PinningMode.IsValid() {
 		return fmt.Errorf("policy: invalid tool_guard.pinning_mode %q (expected strict or tofu)", c.ToolGuard.PinningMode)
+	}
+	if c.Redactor.EntropyThreshold < 0 {
+		return fmt.Errorf("policy: redactor.entropy_threshold must be >= 0, got %v", c.Redactor.EntropyThreshold)
+	}
+	if c.Redactor.EntropyMinLength < 0 {
+		return fmt.Errorf("policy: redactor.entropy_min_length must be >= 0, got %d", c.Redactor.EntropyMinLength)
 	}
 
 	seenIDs := make(map[string]struct{}, len(c.Rules))
