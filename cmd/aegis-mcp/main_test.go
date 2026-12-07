@@ -152,3 +152,76 @@ func TestCLIUsageAndErrorsWriteOnlyToStderr(t *testing.T) {
 		t.Fatalf("expected exit code 0, got %d; stderr:\n%s", code, errBuf.String())
 	}
 }
+
+func TestCLIProxyWithPolicyConfigAndFailClosedStartup(t *testing.T) {
+	mockBin := buildBinary(t, "../../test/mockserver", "mockserver")
+	devConfig := filepath.Join("..", "..", "configs", "dev-default.yaml")
+
+	// 1. Valid config enforces policy via --config and --role flags.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf bytes.Buffer
+
+	done := make(chan int, 1)
+	go func() {
+		c := run(context.Background(), []string{
+			"proxy", "--config", devConfig, "--role", "developer", "--", mockBin,
+		}, inR, outW, &errBuf)
+		_ = outW.Close()
+		done <- c
+	}()
+
+	fw := protocol.NewFrameWriter(inW, protocol.DefaultMaxFrameSize)
+	fr := protocol.NewFrameReader(outR, protocol.DefaultMaxFrameSize)
+
+	// Allowed tool: query_db.
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`1`),
+		Method:  protocol.MethodToolsCall,
+		Params:  json.RawMessage(`{"name":"query_db","arguments":{"sql":"SELECT 1"}}`),
+	}); err != nil {
+		t.Fatalf("write query_db: %v", err)
+	}
+	resp, err := fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read query_db resp: %v", err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("expected query_db allowed, got %+v", resp.Error)
+	}
+
+	// Denied tool: read_file targeting ~/.ssh/id_rsa blocked by deny-ssh-or-env-reads.
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`2`),
+		Method:  protocol.MethodToolsCall,
+		Params:  json.RawMessage(`{"name":"read_file","arguments":{"path":"/home/user/.ssh/id_rsa"}}`),
+	}); err != nil {
+		t.Fatalf("write ssh read_file: %v", err)
+	}
+	resp, err = fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read ssh deny resp: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != protocol.ErrPolicyDenied {
+		t.Fatalf("expected ErrPolicyDenied (-32003), got %+v", resp)
+	}
+
+	_ = inW.Close()
+	if code := <-done; code != 0 {
+		t.Fatalf("expected exit code 0, got %d; stderr:\n%s", code, errBuf.String())
+	}
+
+	// 2. Invalid config path fails closed immediately with non-zero exit and zero stdout output.
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"proxy", "--config", filepath.Join(t.TempDir(), "missing.yaml"), "--", mockBin,
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for missing config")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout on startup error, got %q", stdout.String())
+	}
+}
