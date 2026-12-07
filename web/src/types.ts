@@ -40,6 +40,38 @@ export interface HealthResponse {
   policy_loaded: boolean;
   default_action: string;
   rule_count: number;
+  audit_enabled?: boolean;
+}
+
+export interface AuditEntry {
+  id: number;
+  timestamp: string;
+  session_id: string;
+  trace_id: string;
+  server: string;
+  method: string;
+  tool_name: string;
+  decision: string;
+  rule_id: string;
+  redaction_counts?: Record<string, number>;
+  latency_ms: number;
+  args_sha256: string;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AuditVerifyResult {
+  valid: boolean;
+  total_rows: number;
+  corrupted_row_id?: number;
+  reason?: string;
 }
 
 export interface RateLimitConfig {
