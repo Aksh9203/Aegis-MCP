@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/Aksh9203/aegis-mcp/internal/policy"
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
 )
@@ -47,6 +49,10 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
+	configPath := fs.String("config", "", "path to declarative YAML policy config")
+	role := fs.String("role", "developer", "caller role exposed to CEL rules as session.role")
+	serverName := fs.String("server", "", "logical upstream server name exposed to CEL rules as server (defaults to upstream command basename)")
+	sessionID := fs.String("session-id", "", "optional session identifier (auto-generated if omitted)")
 	logLevelStr := fs.String("log-level", "info", "log level (debug, info, warn, error)")
 	maxFrameSize := fs.Int("max-frame-size", protocol.DefaultMaxFrameSize, "maximum JSON-RPC frame size in bytes")
 
@@ -74,6 +80,46 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Level: level,
 	}))
 
+	var mw transport.Middleware
+	if strings.TrimSpace(*configPath) != "" {
+		cfg, err := policy.LoadConfig(*configPath)
+		if err != nil {
+			logger.Error("failed to load policy config (fail-closed startup)", "config", *configPath, "error", err)
+			return 1
+		}
+		engine, err := policy.NewEngine(cfg)
+		if err != nil {
+			logger.Error("failed to compile policy engine (fail-closed startup)", "config", *configPath, "error", err)
+			return 1
+		}
+
+		srvName := strings.TrimSpace(*serverName)
+		if srvName == "" {
+			srvName = filepath.Base(upstreamArgs[0])
+		}
+
+		policyMW, err := policy.NewMiddleware(engine, nil, policy.MiddlewareOptions{
+			SessionID:  strings.TrimSpace(*sessionID),
+			Role:       strings.TrimSpace(*role),
+			ServerName: srvName,
+			Logger:     logger,
+		})
+		if err != nil {
+			logger.Error("failed to initialize policy middleware", "error", err)
+			return 1
+		}
+		mw = policyMW
+
+		logger.Info("policy engine loaded",
+			"config", *configPath,
+			"rules", len(cfg.Rules),
+			"default_action", string(cfg.DefaultAction),
+			"role", strings.TrimSpace(*role),
+			"server", srvName,
+			"session_id", policyMW.SessionID(),
+		)
+	}
+
 	proxy, err := transport.NewStdioProxy(transport.StdioConfig{
 		Command:      upstreamArgs[0],
 		Args:         upstreamArgs[1:],
@@ -82,6 +128,7 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Stderr:       stderr,
 		MaxFrameSize: *maxFrameSize,
 		Logger:       logger,
+		Middleware:   mw,
 	})
 	if err != nil {
 		logger.Error("failed to initialize stdio proxy", "error", err)
@@ -116,5 +163,5 @@ func parseLogLevel(raw string) (slog.Level, error) {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  aegis-mcp proxy [--log-level info] [--max-frame-size 10485760] -- <upstream-cmd> [args...]")
+	fmt.Fprintln(w, "  aegis-mcp proxy [--config policy.yaml] [--role developer] [--server name] [--log-level info] -- <upstream-cmd> [args...]")
 }

@@ -1,0 +1,66 @@
+# AegisMCP Strict Production Postgres Policy
+# Evaluation order: top-down first-match. Unmatched tools fail closed (default_action: deny).
+version: "1"
+default_action: deny
+
+session_limits:
+  max_calls_per_session: 100
+  approval_timeout_seconds: 60
+
+rules:
+  - id: deny-non-admin-prod-mutations
+    description: Block non-admin callers from mutating or deleting production records
+    server: "*"
+    tool: "*delete*"
+    when: 'session.role != "admin" && ("env" in args && args.env == "prod")'
+    action: deny
+
+  - id: deny-sensitive-secret-tools
+    description: Hard-block any tool exposing raw credentials or secrets
+    tool: "*secret*"
+    action: deny
+
+  - id: approve-admin-deletes
+    description: Require explicit human approval for delete operations even for privileged roles
+    tool: "delete_*"
+    when: 'session.role == "admin"'
+    action: require_approval
+    rate_limit:
+      requests_per_minute: 5
+      burst: 1
+
+  - id: allow-postgres-readonly-queries
+    description: Allow bounded read-only SQL queries with strict SQL AST inspection and rate limiting
+    tool: "query_*"
+    action: allow
+    rate_limit:
+      requests_per_minute: 60
+      burst: 10
+    sql_guard:
+      enabled: true
+      allow_writes: false
+      require_where: true
+      require_limit: true
+      max_limit: 500
+      blocked_tables:
+        - credentials
+        - api_keys
+        - audit_logs
+        - pg_shadow
+
+  - id: allow-postgres-prefixed-reads
+    description: Allow postgres_* read tools with SQL guardrails
+    tool: "postgres_query*"
+    action: allow
+    rate_limit:
+      requests_per_minute: 30
+      burst: 5
+    sql_guard:
+      enabled: true
+      allow_writes: false
+      require_where: false
+      require_limit: true
+      max_limit: 200
+      blocked_tables:
+        - secrets
+        - payment_tokens

@@ -1,0 +1,53 @@
+# AegisMCP Local Development Policy (Zero-Trust Default-Deny)
+# Suitable for local development and testing against test/mockserver.
+version: "1"
+default_action: deny
+
+session_limits:
+  max_calls_per_session: 200
+  approval_timeout_seconds: 45
+
+rules:
+  - id: deny-prod-env-in-dev
+    description: Prevent local dev agents from targeting production environments
+    tool: "*"
+    when: '"env" in args && args.env == "prod"'
+    action: deny
+
+  - id: deny-ssh-or-env-reads
+    description: Block reading sensitive dotfiles or SSH private keys
+    tool: "read_file"
+    when: '"path" in args && (args.path.contains(".ssh") || args.path.endsWith(".env"))'
+    action: deny
+
+  - id: allow-read-file
+    description: Allow workspace file reads with burst protection
+    tool: "read_file"
+    action: allow
+    rate_limit:
+      requests_per_minute: 120
+      burst: 20
+
+  - id: allow-query-db
+    description: Allow read-only database queries in local development
+    tool: "query_db"
+    action: allow
+    rate_limit:
+      requests_per_minute: 60
+      burst: 15
+    sql_guard:
+      enabled: true
+      allow_writes: false
+      require_where: false
+      require_limit: true
+      max_limit: 1000
+      blocked_tables:
+        - secrets
+
+  - id: approve-delete-record
+    description: Require human approval before deleting database records
+    tool: "delete_record"
+    action: require_approval
+    rate_limit:
+      requests_per_minute: 10
+      burst: 2
