@@ -16,10 +16,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Aksh9203/aegis-mcp/internal/approval"
 	"github.com/Aksh9203/aegis-mcp/internal/inspector"
 	"github.com/Aksh9203/aegis-mcp/internal/policy"
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 	"github.com/Aksh9203/aegis-mcp/internal/redactor"
+	"github.com/Aksh9203/aegis-mcp/internal/server"
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
 )
 
@@ -63,6 +65,9 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	lockfilePath := fs.String("lockfile", "", "path to SHA-256 tool pinning lockfile (e.g. tools.lock.json)")
 	trustOnFirstUse := fs.Bool("trust-on-first-use", false, "enable trust-on-first-use (TOFU) pinning when using --lockfile")
 	poisoningModeFlag := fs.String("poisoning-mode", "", "tool-poisoning mode override (block or sanitize)")
+	uiAddr := fs.String("ui-addr", server.DefaultAddr, "listen address for embedded HITL dashboard & API (set --no-ui to disable)")
+	uiToken := fs.String("ui-token", "", "optional bearer token for control-plane API/WS auth (or AEGIS_UI_TOKEN env)")
+	noUI := fs.Bool("no-ui", false, "disable the embedded HTTP/WebSocket control-plane dashboard")
 	logLevelStr := fs.String("log-level", "info", "log level (debug, info, warn, error)")
 	maxFrameSize := fs.Int("max-frame-size", protocol.DefaultMaxFrameSize, "maximum JSON-RPC frame size in bytes")
 
@@ -96,14 +101,17 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 
 	var (
-		middlewares []transport.Middleware
-		toolGuard   = policy.ToolGuardConfig{
+		middlewares     []transport.Middleware
+		loadedCfg       *policy.PolicyConfig
+		activePinner    *inspector.Pinner
+		approvalTimeout = approval.DefaultApprovalTimeout
+		toolGuard       = policy.ToolGuardConfig{
 			PoisoningMode:        policy.PoisoningModeBlock,
 			MaxDescriptionLength: policy.DefaultMaxDescriptionLength,
 			PinningMode:          policy.PinningModeStrict,
 		}
 		redactorCfg redactor.Config
-		policyMW    transport.Middleware
+		policyEngine *policy.Engine
 	)
 
 	if strings.TrimSpace(*configPath) != "" {
@@ -118,7 +126,12 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			return 1
 		}
 
+		loadedCfg = cfg
+		policyEngine = engine
 		toolGuard = cfg.ToolGuard
+		if cfg.SessionLimits.ApprovalTimeoutSeconds > 0 {
+			approvalTimeout = time.Duration(cfg.SessionLimits.ApprovalTimeoutSeconds) * time.Second
+		}
 		redactorCfg = redactor.Config{
 			Enabled:          cfg.Redactor.Enabled,
 			EntropyEnabled:   cfg.Redactor.EntropyEnabled,
@@ -126,28 +139,6 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			EntropyMinLength: cfg.Redactor.EntropyMinLength,
 			Allowlist:        cfg.Redactor.Allowlist,
 		}
-
-		pmw, err := policy.NewMiddleware(engine, nil, policy.MiddlewareOptions{
-			SessionID:  strings.TrimSpace(*sessionID),
-			Role:       strings.TrimSpace(*role),
-			ServerName: srvName,
-			Logger:     logger,
-			SQLGuard:   inspector.NewSQLGuardFunc(inspector.NewSQLInspector()),
-		})
-		if err != nil {
-			logger.Error("failed to initialize policy middleware", "error", err)
-			return 1
-		}
-		policyMW = pmw
-
-		logger.Info("policy engine loaded",
-			"config", *configPath,
-			"rules", len(cfg.Rules),
-			"default_action", string(cfg.DefaultAction),
-			"role", strings.TrimSpace(*role),
-			"server", srvName,
-			"session_id", pmw.SessionID(),
-		)
 	}
 
 	// Apply CLI flag overrides on top of policy.ToolGuard defaults.
@@ -164,6 +155,15 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			return 2
 		}
 		toolGuard.PoisoningMode = mode
+	}
+
+	// Control plane event hub & HITL approval broker.
+	hub := approval.NewEventHub(approval.DefaultTrafficBufferSize)
+	var broker *approval.Broker
+	var controlPlane *server.Server
+
+	if !*noUI && strings.TrimSpace(*uiAddr) != "" {
+		broker = approval.NewBroker(approvalTimeout, hub)
 	}
 
 	if toolGuard.IsEnabled() {
@@ -184,9 +184,27 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			logger.Error("failed to initialize tool pinner (fail-closed startup)", "error", err)
 			return 1
 		}
+		activePinner = pinner
 		inspectorMW, err := inspector.NewMiddleware(scanner, pinner, inspector.MiddlewareOptions{
 			ServerName: srvName,
 			Logger:     logger,
+			OnSecurityEvent: func(ev inspector.SecurityEvent) {
+				hub.RecordTraffic(approval.TrafficEvent{
+					Server:   ev.Server,
+					Method:   protocol.MethodToolsList,
+					ToolName: ev.ToolName,
+					Status:   "POISON_BLOCKED",
+					RuleID:   ev.Type,
+					Reason:   ev.Reason,
+					Metadata: map[string]any{
+						"severity":      ev.Severity,
+						"action":        ev.Action,
+						"expected_hash": ev.ExpectedHash,
+						"actual_hash":   ev.ActualHash,
+						"findings":      len(ev.Findings),
+					},
+				})
+			},
 		})
 		if err != nil {
 			logger.Error("failed to initialize tool inspector middleware", "error", err)
@@ -195,8 +213,47 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		middlewares = append(middlewares, inspectorMW)
 	}
 
-	if policyMW != nil {
-		middlewares = append(middlewares, policyMW)
+	if policyEngine != nil {
+		var approvalFn policy.ApprovalFunc
+		if broker != nil {
+			approvalFn = approval.NewPolicyApprovalFunc(broker)
+		}
+
+		pmw, err := policy.NewMiddleware(policyEngine, nil, policy.MiddlewareOptions{
+			SessionID:    strings.TrimSpace(*sessionID),
+			Role:         strings.TrimSpace(*role),
+			ServerName:   srvName,
+			Logger:       logger,
+			SQLGuard:     inspector.NewSQLGuardFunc(inspector.NewSQLInspector()),
+			ApprovalFunc: approvalFn,
+			OnDecision: func(ev policy.DecisionEvent) {
+				hub.RecordTraffic(approval.TrafficEvent{
+					SessionID: ev.SessionID,
+					Server:    ev.Server,
+					Method:    protocol.MethodToolsCall,
+					ToolName:  ev.ToolName,
+					Status:    ev.Status,
+					RuleID:    ev.RuleID,
+					Reason:    ev.Reason,
+					LatencyMS: float64(ev.Latency.Microseconds()) / 1000.0,
+					Metadata:  ev.Metadata,
+				})
+			},
+		})
+		if err != nil {
+			logger.Error("failed to initialize policy middleware", "error", err)
+			return 1
+		}
+		middlewares = append(middlewares, pmw)
+
+		logger.Info("policy engine loaded",
+			"config", *configPath,
+			"rules", len(loadedCfg.Rules),
+			"default_action", string(loadedCfg.DefaultAction),
+			"role", strings.TrimSpace(*role),
+			"server", srvName,
+			"session_id", pmw.SessionID(),
+		)
 	}
 
 	if redactorCfg.IsEnabled() {
@@ -207,12 +264,61 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 		redMW, err := redactor.NewMiddleware(red, redactor.MiddlewareOptions{
 			Logger: logger,
+			OnRedaction: func(toolName string, summary redactor.RedactionSummary) {
+				hub.RecordTraffic(approval.TrafficEvent{
+					Server:              srvName,
+					Method:              protocol.MethodToolsCall,
+					ToolName:            toolName,
+					Status:              "ALLOW",
+					RuleID:              "response-redactor",
+					Reason:              fmt.Sprintf("redacted %d sensitive value(s) from response", summary.TotalRedactions),
+					RedactionCount:      summary.TotalRedactions,
+					RedactionCategories: summary.Counts,
+				})
+			},
 		})
 		if err != nil {
 			logger.Error("failed to initialize response redactor middleware", "error", err)
 			return 1
 		}
 		middlewares = append(middlewares, redMW)
+	}
+
+	if broker != nil {
+		token := strings.TrimSpace(*uiToken)
+		if token == "" {
+			token = strings.TrimSpace(os.Getenv("AEGIS_UI_TOKEN"))
+		}
+		cp, err := server.New(server.Config{
+			Addr:      strings.TrimSpace(*uiAddr),
+			AuthToken: token,
+			Broker:    broker,
+			Hub:       hub,
+			PolicySnapshot: func() *policy.PolicyConfig {
+				return loadedCfg
+			},
+			PinnedTools: func() []inspector.PinnedToolView {
+				if activePinner == nil {
+					return nil
+				}
+				return activePinner.Snapshot()
+			},
+			Logger: logger,
+		})
+		if err != nil {
+			logger.Error("failed to initialize control plane server", "error", err)
+			return 1
+		}
+		if _, err := cp.Start(); err != nil {
+			logger.Error("failed to start control plane server", "addr", *uiAddr, "error", err)
+			return 1
+		}
+		controlPlane = cp
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = controlPlane.Shutdown(shutdownCtx)
+		}()
 	}
 
 	proxy, err := transport.NewStdioProxy(transport.StdioConfig{
@@ -440,6 +546,6 @@ func parseLogLevel(raw string) (slog.Level, error) {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  aegis-mcp proxy [--config policy.yaml] [--role developer] [--lockfile tools.lock.json] [--trust-on-first-use] [--poisoning-mode block|sanitize] -- <upstream-cmd> [args...]")
+	fmt.Fprintln(w, "  aegis-mcp proxy [--config policy.yaml] [--role developer] [--lockfile tools.lock.json] [--ui-addr 127.0.0.1:8787] [--ui-token secret] [--no-ui] -- <upstream-cmd> [args...]")
 	fmt.Fprintln(w, "  aegis-mcp pin   [--lockfile tools.lock.json] [--server name] -- <upstream-cmd> [args...]")
 }

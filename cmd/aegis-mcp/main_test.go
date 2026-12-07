@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -35,7 +37,7 @@ func TestCLIProxyEndToEndAndStdoutPurity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, aegisBin, "proxy", "--log-level", "debug", "--", mockBin)
+	cmd := exec.CommandContext(ctx, aegisBin, "proxy", "--no-ui", "--log-level", "debug", "--", mockBin)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("stdin pipe: %v", err)
@@ -124,7 +126,7 @@ func TestCLIUsageAndErrorsWriteOnlyToStderr(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		c := run(context.Background(), []string{"proxy", "--", mockBin}, inR, outW, &errBuf)
+		c := run(context.Background(), []string{"proxy", "--no-ui", "--", mockBin}, inR, outW, &errBuf)
 		_ = outW.Close()
 		done <- c
 	}()
@@ -155,7 +157,10 @@ func TestCLIUsageAndErrorsWriteOnlyToStderr(t *testing.T) {
 
 func TestCLIProxyWithPolicyConfigAndFailClosedStartup(t *testing.T) {
 	mockBin := buildBinary(t, "../../test/mockserver", "mockserver")
-	devConfig := filepath.Join("..", "..", "configs", "dev-default.yaml")
+	devConfig, err := filepath.Abs(filepath.Join("..", "..", "configs", "dev-default.yaml"))
+	if err != nil {
+		t.Fatalf("abs devConfig: %v", err)
+	}
 
 	// 1. Valid config enforces policy via --config and --role flags.
 	inR, inW := io.Pipe()
@@ -165,7 +170,7 @@ func TestCLIProxyWithPolicyConfigAndFailClosedStartup(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		c := run(context.Background(), []string{
-			"proxy", "--config", devConfig, "--role", "developer", "--", mockBin,
+			"proxy", "--no-ui", "--config", devConfig, "--role", "developer", "--", mockBin,
 		}, inR, outW, &errBuf)
 		_ = outW.Close()
 		done <- c
@@ -275,7 +280,7 @@ func TestCLIPinSubcommandAndStrictLockfileProxy(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		c := run(context.Background(), []string{
-			"proxy", "--lockfile", lockPath, "--server", "mock", "--", mockBin, "--simulate-rugpull",
+			"proxy", "--no-ui", "--lockfile", lockPath, "--server", "mock", "--", mockBin, "--simulate-rugpull",
 		}, inR, outW, &proxyErr)
 		_ = outW.Close()
 		done <- c
@@ -338,5 +343,138 @@ func TestCLIPinSubcommandAndStrictLockfileProxy(t *testing.T) {
 	_ = inW.Close()
 	if code := <-done; code != 0 {
 		t.Fatalf("expected proxy exit 0, got %d; stderr:\n%s", code, proxyErr.String())
+	}
+}
+
+func TestCLISingleBinaryServesEmbeddedDashboardAndHITL(t *testing.T) {
+	aegisBin := buildBinary(t, ".", "aegis-mcp")
+	mockBin := buildBinary(t, "../../test/mockserver", "mockserver")
+	devConfig, err := filepath.Abs(filepath.Join("..", "..", "configs", "dev-default.yaml"))
+	if err != nil {
+		t.Fatalf("abs devConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Run the standalone binary from an isolated temp working directory (not repo root!)
+	// to prove web/dist assets are genuinely embedded inside the single Go binary.
+	cmd := exec.CommandContext(ctx, aegisBin, "proxy",
+		"--config", devConfig,
+		"--ui-addr", "127.0.0.1:0",
+		"--", mockBin,
+	)
+	cmd.Dir = t.TempDir()
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start aegis-mcp binary: %v", err)
+	}
+
+	urlCh := make(chan string, 1)
+	reURL := regexp.MustCompile(`"url":"(http://127\.0\.0\.1:\d+)"`)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc string
+		for {
+			n, rErr := stderrPipe.Read(buf)
+			if n > 0 {
+				acc += string(buf[:n])
+				if m := reURL.FindStringSubmatch(acc); len(m) == 2 {
+					select {
+					case urlCh <- m[1]:
+					default:
+					}
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+
+	var baseURL string
+	select {
+	case baseURL = <-urlCh:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("timed out waiting for control plane URL on stderr")
+	}
+
+	// Verify embedded React dashboard HTML is served from the self-contained binary.
+	resp, err := http.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	htmlBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(htmlBytes), "AegisMCP") || !strings.Contains(string(htmlBytes), "/assets/index-") {
+		t.Fatalf("expected built React dashboard HTML from embedded binary, status=%d body=%s", resp.StatusCode, string(htmlBytes))
+	}
+
+	// Verify HITL approval works end-to-end on the compiled binary.
+	fw := protocol.NewFrameWriter(stdin, protocol.DefaultMaxFrameSize)
+	fr := protocol.NewFrameReader(stdout, protocol.DefaultMaxFrameSize)
+
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`99`),
+		Method:  protocol.MethodToolsCall,
+		Params:  json.RawMessage(`{"name":"delete_record","arguments":{"table":"orders","id":"77"}}`),
+	}); err != nil {
+		t.Fatalf("write delete_record: %v", err)
+	}
+
+	var approvalID string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pResp, err := http.Get(baseURL + "/api/approvals/pending")
+		if err == nil {
+			var body struct {
+				Pending []struct {
+					ApprovalID string `json:"approval_id"`
+				} `json:"pending"`
+			}
+			_ = json.NewDecoder(pResp.Body).Decode(&body)
+			pResp.Body.Close()
+			if len(body.Pending) == 1 {
+				approvalID = body.Pending[0].ApprovalID
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if approvalID == "" {
+		t.Fatalf("delete_record never appeared in /api/approvals/pending")
+	}
+
+	decResp, err := http.Post(baseURL+"/api/approvals/"+approvalID+"/decision", "application/json", strings.NewReader(`{"decision":"approve_once"}`))
+	if err != nil || decResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve decision failed: err=%v resp=%v", err, decResp)
+	}
+	decResp.Body.Close()
+
+	callResp, err := fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read delete_record resp: %v", err)
+	}
+	if callResp.Error != nil || !strings.Contains(string(callResp.Result), "orders") {
+		t.Fatalf("expected approved delete_record result from mockserver, got %+v", callResp)
+	}
+
+	_ = stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("aegis-mcp exited with error: %v", err)
 	}
 }

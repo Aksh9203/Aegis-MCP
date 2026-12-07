@@ -1,0 +1,19 @@
+# Node dependencies (compiled web/dist is committed for single-binary go:embed builds)
+web/node_modules/
+
+# Go build binaries & coverage artifacts
+/aegis-mcp
+/aegis-mcp.exe
+/mockserver
+/mockserver.exe
+*.out
+*.test
+
+# Local lockfiles & SQLite runtime DBs
+*.db
+*.db-shm
+*.db-wal
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db

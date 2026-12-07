@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
@@ -16,25 +17,67 @@ import (
 // Injected by callers (e.g. inspector.NewSQLGuardFunc) to avoid circular imports.
 type SQLGuardFunc func(args map[string]any, cfg SQLGuardConfig) (allowed bool, violations []string, err error)
 
+// ApprovalRequest carries the context needed by a Human-in-the-Loop approval gate.
+type ApprovalRequest struct {
+	SessionID string
+	Server    string
+	ToolName  string
+	RuleID    string
+	Reason    string
+	Role      string
+	Arguments map[string]any
+	SQL       string
+	Timeout   time.Duration
+}
+
+// ApprovalOutcome represents the result of a Human-in-the-Loop approval gate.
+type ApprovalOutcome struct {
+	Approved   bool
+	TimedOut   bool
+	ApprovalID string
+	Scope      string
+	Reason     string
+	Operator   string
+}
+
+// ApprovalFunc pauses an in-flight request for operator approval.
+type ApprovalFunc func(ctx context.Context, req ApprovalRequest) (ApprovalOutcome, error)
+
+// DecisionEvent summarizes a policy decision for telemetry / live traffic feeds.
+type DecisionEvent struct {
+	SessionID string
+	Server    string
+	ToolName  string
+	Status    string
+	RuleID    string
+	Reason    string
+	Latency   time.Duration
+	Metadata  map[string]any
+}
+
 // MiddlewareOptions configures the policy enforcement transport.Middleware.
 type MiddlewareOptions struct {
-	SessionID  string
-	Role       string
-	ServerName string
-	Logger     *slog.Logger
-	SQLGuard   SQLGuardFunc
+	SessionID    string
+	Role         string
+	ServerName   string
+	Logger       *slog.Logger
+	SQLGuard     SQLGuardFunc
+	ApprovalFunc ApprovalFunc
+	OnDecision   func(DecisionEvent)
 }
 
 // Middleware adapts a compiled policy.Engine and policy.Limiter to the
 // transport.Middleware interface for fail-closed JSON-RPC enforcement.
 type Middleware struct {
-	engine     *Engine
-	limiter    *Limiter
-	sqlGuard   SQLGuardFunc
-	sessionID  string
-	role       string
-	serverName string
-	logger     *slog.Logger
+	engine       *Engine
+	limiter      *Limiter
+	sqlGuard     SQLGuardFunc
+	approvalFunc ApprovalFunc
+	onDecision   func(DecisionEvent)
+	sessionID    string
+	role         string
+	serverName   string
+	logger       *slog.Logger
 }
 
 // NewMiddleware constructs a policy enforcement Middleware.
@@ -51,13 +94,15 @@ func NewMiddleware(engine *Engine, limiter *Limiter, opts MiddlewareOptions) (*M
 		sessionID = generateSessionID()
 	}
 	return &Middleware{
-		engine:     engine,
-		limiter:    limiter,
-		sqlGuard:   opts.SQLGuard,
-		sessionID:  sessionID,
-		role:       opts.Role,
-		serverName: opts.ServerName,
-		logger:     opts.Logger,
+		engine:       engine,
+		limiter:      limiter,
+		sqlGuard:     opts.SQLGuard,
+		approvalFunc: opts.ApprovalFunc,
+		onDecision:   opts.OnDecision,
+		sessionID:    sessionID,
+		role:         opts.Role,
+		serverName:   opts.ServerName,
+		logger:       opts.Logger,
 	}, nil
 }
 
@@ -67,8 +112,9 @@ func (m *Middleware) SessionID() string {
 }
 
 // OnClientMessage enforces session call budgets, zero-trust CEL policy rules,
-// and per-rule token-bucket rate limits on every MCP `tools/call` request.
-func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (transport.Decision, *protocol.Message, error) {
+// SQL AST guardrails, HITL approvals, and per-rule token-bucket rate limits on
+// every MCP `tools/call` request.
+func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message) (transport.Decision, *protocol.Message, error) {
 	if msg == nil {
 		return transport.DecisionDeny, nil, fmt.Errorf("policy: nil client message")
 	}
@@ -78,8 +124,10 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 		return transport.DecisionAllow, msg, nil
 	}
 
+	start := time.Now()
 	params, err := msg.ParseToolCallParams()
 	if err != nil {
+		m.emitDecision("", "DENY", "invalid-params", err.Error(), time.Since(start), nil)
 		return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, fmt.Sprintf("invalid tools/call params (fail-closed): %v", err), map[string]any{
 			"rule_id": "invalid-params",
 		}), nil
@@ -87,6 +135,7 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 
 	args, err := params.ParseArguments()
 	if err != nil {
+		m.emitDecision(params.Name, "DENY", "invalid-arguments", err.Error(), time.Since(start), nil)
 		return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, fmt.Sprintf("invalid tools/call arguments (fail-closed): %v", err), map[string]any{
 			"rule_id": "invalid-arguments",
 			"tool":    params.Name,
@@ -97,6 +146,7 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 	callCount, budgetErr := m.limiter.RecordSessionCall(m.sessionID)
 	if budgetErr != nil {
 		m.logDecision("rate_limited", params.Name, "session-budget", budgetErr.Error())
+		m.emitDecision(params.Name, "RATE_LIMITED", "session-budget", budgetErr.Error(), time.Since(start), nil)
 		return transport.DecisionDeny, protocol.NewRateLimitedError(msg.ID, budgetErr.Error(), map[string]any{
 			"rule_id":    "session-budget",
 			"tool":       params.Name,
@@ -121,43 +171,106 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 	case ActionAllow:
 		// 3. Enforce deep SQL AST guardrails if enabled on the matched rule.
 		if denyResp := m.enforceSQLGuard(msg.ID, params.Name, args, res); denyResp != nil {
+			m.emitDecision(params.Name, "DENY", res.RuleID, denyResp.Error.Message, time.Since(start), nil)
 			return transport.DecisionDeny, denyResp, nil
 		}
 
 		// 4. Enforce per-rule token-bucket rate limit if configured on the matched rule.
-		if res.MatchedRule != nil && res.MatchedRule.RateLimit != nil {
-			scopeKey := res.RuleID
-			if scopeKey == "" {
-				scopeKey = params.Name
-			}
-			if rlErr := m.limiter.AllowRule(m.sessionID, scopeKey, *res.MatchedRule.RateLimit); rlErr != nil {
-				m.logDecision("rate_limited", params.Name, res.RuleID, rlErr.Error())
-				return transport.DecisionDeny, protocol.NewRateLimitedError(msg.ID, rlErr.Error(), map[string]any{
-					"rule_id":    res.RuleID,
-					"tool":       params.Name,
-					"session_id": m.sessionID,
-				}), nil
-			}
+		if rlResp := m.enforceRuleRateLimit(msg.ID, params.Name, res); rlResp != nil {
+			m.emitDecision(params.Name, "RATE_LIMITED", res.RuleID, rlResp.Error.Message, time.Since(start), nil)
+			return transport.DecisionDeny, rlResp, nil
 		}
+
 		m.logDecision("allow", params.Name, res.RuleID, res.Reason)
+		m.emitDecision(params.Name, "ALLOW", res.RuleID, res.Reason, time.Since(start), nil)
 		return transport.DecisionAllow, msg, nil
 
 	case ActionRequireApproval:
 		// Still enforce SQL guardrails before approval so forbidden SQL is hard-denied immediately.
 		if denyResp := m.enforceSQLGuard(msg.ID, params.Name, args, res); denyResp != nil {
+			m.emitDecision(params.Name, "DENY", res.RuleID, denyResp.Error.Message, time.Since(start), nil)
 			return transport.DecisionDeny, denyResp, nil
 		}
-		// Fail closed until Phase 5 Human-in-the-Loop approval gateway is wired.
-		reason := fmt.Sprintf("tool %q requires human approval by rule %q (fail-closed: approval gateway not active)", params.Name, res.RuleID)
-		m.logDecision("require_approval_denied", params.Name, res.RuleID, reason)
-		return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, reason, map[string]any{
-			"rule_id": res.RuleID,
-			"tool":    params.Name,
-			"action":  string(res.Action),
-		}), nil
+
+		if m.approvalFunc == nil {
+			reason := fmt.Sprintf("tool %q requires human approval by rule %q (fail-closed: approval gateway not active)", params.Name, res.RuleID)
+			m.logDecision("require_approval_denied", params.Name, res.RuleID, reason)
+			m.emitDecision(params.Name, "DENY", res.RuleID, reason, time.Since(start), nil)
+			return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, reason, map[string]any{
+				"rule_id": res.RuleID,
+				"tool":    params.Name,
+				"action":  string(res.Action),
+			}), nil
+		}
+
+		timeout := time.Duration(m.engine.Config().SessionLimits.ApprovalTimeoutSeconds) * time.Second
+		outcome, apErr := m.approvalFunc(ctx, ApprovalRequest{
+			SessionID: m.sessionID,
+			Server:    m.serverName,
+			ToolName:  params.Name,
+			RuleID:    res.RuleID,
+			Reason:    res.Reason,
+			Role:      m.role,
+			Arguments: args,
+			SQL:       extractSQLPreview(args),
+			Timeout:   timeout,
+		})
+
+		if outcome.TimedOut {
+			reason := outcome.Reason
+			if reason == "" {
+				reason = fmt.Sprintf("approval timed out for tool %q on rule %q (fail-closed)", params.Name, res.RuleID)
+			}
+			m.logDecision("approval_timeout", params.Name, res.RuleID, reason)
+			m.emitDecision(params.Name, "TIMED_OUT", res.RuleID, reason, time.Since(start), map[string]any{
+				"approval_id": outcome.ApprovalID,
+			})
+			return transport.DecisionDeny, protocol.NewApprovalTimeoutError(msg.ID, reason, map[string]any{
+				"rule_id":     res.RuleID,
+				"tool":        params.Name,
+				"approval_id": outcome.ApprovalID,
+			}), nil
+		}
+
+		if apErr != nil || !outcome.Approved {
+			reason := outcome.Reason
+			if reason == "" {
+				if apErr != nil {
+					reason = fmt.Sprintf("approval failed (fail-closed): %v", apErr)
+				} else {
+					reason = fmt.Sprintf("operator denied tool %q on rule %q", params.Name, res.RuleID)
+				}
+			}
+			m.logDecision("approval_denied", params.Name, res.RuleID, reason)
+			m.emitDecision(params.Name, "DENY", res.RuleID, reason, time.Since(start), map[string]any{
+				"approval_id": outcome.ApprovalID,
+				"operator":    outcome.Operator,
+			})
+			return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, reason, map[string]any{
+				"rule_id":     res.RuleID,
+				"tool":        params.Name,
+				"approval_id": outcome.ApprovalID,
+				"operator":    outcome.Operator,
+			}), nil
+		}
+
+		// Operator approved: enforce per-rule rate limit before forwarding upstream.
+		if rlResp := m.enforceRuleRateLimit(msg.ID, params.Name, res); rlResp != nil {
+			m.emitDecision(params.Name, "RATE_LIMITED", res.RuleID, rlResp.Error.Message, time.Since(start), nil)
+			return transport.DecisionDeny, rlResp, nil
+		}
+
+		m.logDecision("approved", params.Name, res.RuleID, outcome.Scope)
+		m.emitDecision(params.Name, "APPROVED", res.RuleID, outcome.Reason, time.Since(start), map[string]any{
+			"approval_id": outcome.ApprovalID,
+			"scope":       outcome.Scope,
+			"operator":    outcome.Operator,
+		})
+		return transport.DecisionAllow, msg, nil
 
 	case ActionDeny:
 		m.logDecision("deny", params.Name, res.RuleID, res.Reason)
+		m.emitDecision(params.Name, "DENY", res.RuleID, res.Reason, time.Since(start), nil)
 		return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, res.Reason, map[string]any{
 			"rule_id": res.RuleID,
 			"tool":    params.Name,
@@ -168,6 +281,7 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 		// Defensive fail-closed catch-all for any unrecognized action.
 		reason := fmt.Sprintf("unknown policy action %q (fail-closed)", res.Action)
 		m.logDecision("deny", params.Name, res.RuleID, reason)
+		m.emitDecision(params.Name, "DENY", res.RuleID, reason, time.Since(start), nil)
 		return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, reason, map[string]any{
 			"rule_id": res.RuleID,
 			"tool":    params.Name,
@@ -211,6 +325,50 @@ func (m *Middleware) enforceSQLGuard(id []byte, toolName string, args map[string
 		})
 	}
 	return nil
+}
+
+func (m *Middleware) enforceRuleRateLimit(id []byte, toolName string, res EvalResult) *protocol.Message {
+	if res.MatchedRule == nil || res.MatchedRule.RateLimit == nil {
+		return nil
+	}
+	scopeKey := res.RuleID
+	if scopeKey == "" {
+		scopeKey = toolName
+	}
+	if rlErr := m.limiter.AllowRule(m.sessionID, scopeKey, *res.MatchedRule.RateLimit); rlErr != nil {
+		m.logDecision("rate_limited", toolName, res.RuleID, rlErr.Error())
+		return protocol.NewRateLimitedError(id, rlErr.Error(), map[string]any{
+			"rule_id":    res.RuleID,
+			"tool":       toolName,
+			"session_id": m.sessionID,
+		})
+	}
+	return nil
+}
+
+func (m *Middleware) emitDecision(tool, status, ruleID, reason string, latency time.Duration, meta map[string]any) {
+	if m.onDecision == nil {
+		return
+	}
+	m.onDecision(DecisionEvent{
+		SessionID: m.sessionID,
+		Server:    m.serverName,
+		ToolName:  tool,
+		Status:    status,
+		RuleID:    ruleID,
+		Reason:    reason,
+		Latency:   latency,
+		Metadata:  meta,
+	})
+}
+
+func extractSQLPreview(args map[string]any) string {
+	for _, k := range []string{"sql", "query", "statement"} {
+		if s, ok := args[k].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (m *Middleware) logDecision(outcome, tool, ruleID, reason string) {

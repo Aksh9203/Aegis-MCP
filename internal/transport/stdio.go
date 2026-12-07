@@ -382,6 +382,9 @@ func (p *StdioProxy) runClientLoop(
 	clientWriter *protocol.FrameWriter,
 	upstreamWriter *protocol.FrameWriter,
 ) error {
+	var inFlightWG sync.WaitGroup
+	defer inFlightWG.Wait()
+
 	for {
 		msg, err := clientReader.ReadMessage()
 		if err != nil {
@@ -411,42 +414,67 @@ func (p *StdioProxy) runClientLoop(
 			return nil
 		}
 
-		decision, modMsg, mwErr := p.invokeClientHook(ctx, msg)
-		if mwErr != nil || decision != DecisionAllow {
-			reason := "request denied by AegisMCP policy"
-			if mwErr != nil {
-				reason = fmt.Sprintf("policy evaluation failed (fail-closed): %v", mwErr)
-			}
-			p.logger.Info("client message blocked",
-				"method", msg.Method,
-				"decision", string(decision),
-				"error", mwErr,
-			)
-			if msg.IsRequest() {
-				denyResp := modMsg
-				if denyResp == nil || !denyResp.IsResponse() {
-					denyResp = protocol.NewPolicyDeniedError(msg.ID, reason, nil)
+		// Dispatch tools/call requests concurrently so a call paused in the
+		// Human-in-the-Loop approval gate never head-of-line blocks other calls.
+		if msg.Method == protocol.MethodToolsCall && msg.IsRequest() {
+			inFlightWG.Add(1)
+			go func(reqMsg *protocol.Message) {
+				defer inFlightWG.Done()
+				if hErr := p.processClientMessage(ctx, reqMsg, clientWriter, upstreamWriter); hErr != nil {
+					p.logger.Warn("in-flight tools/call handling failed", "error", hErr)
 				}
-				if wErr := clientWriter.WriteMessage(denyResp); wErr != nil {
-					return fmt.Errorf("transport: write deny response to client: %w", wErr)
-				}
-			}
+			}(msg)
 			continue
 		}
 
-		forwardMsg := msg
-		if modMsg != nil {
-			forwardMsg = modMsg
-		}
-
-		trackedKey, tracked := p.pending.Track(forwardMsg)
-		if err := upstreamWriter.WriteMessage(forwardMsg); err != nil {
-			if tracked {
-				p.pending.Delete(trackedKey)
-			}
-			return fmt.Errorf("transport: forward to upstream: %w", err)
+		if err := p.processClientMessage(ctx, msg, clientWriter, upstreamWriter); err != nil {
+			return err
 		}
 	}
+}
+
+func (p *StdioProxy) processClientMessage(
+	ctx context.Context,
+	msg *protocol.Message,
+	clientWriter *protocol.FrameWriter,
+	upstreamWriter *protocol.FrameWriter,
+) error {
+	decision, modMsg, mwErr := p.invokeClientHook(ctx, msg)
+	if mwErr != nil || decision != DecisionAllow {
+		reason := "request denied by AegisMCP policy"
+		if mwErr != nil {
+			reason = fmt.Sprintf("policy evaluation failed (fail-closed): %v", mwErr)
+		}
+		p.logger.Info("client message blocked",
+			"method", msg.Method,
+			"decision", string(decision),
+			"error", mwErr,
+		)
+		if msg.IsRequest() {
+			denyResp := modMsg
+			if denyResp == nil || !denyResp.IsResponse() {
+				denyResp = protocol.NewPolicyDeniedError(msg.ID, reason, nil)
+			}
+			if wErr := clientWriter.WriteMessage(denyResp); wErr != nil {
+				return fmt.Errorf("transport: write deny response to client: %w", wErr)
+			}
+		}
+		return nil
+	}
+
+	forwardMsg := msg
+	if modMsg != nil {
+		forwardMsg = modMsg
+	}
+
+	trackedKey, tracked := p.pending.Track(forwardMsg)
+	if err := upstreamWriter.WriteMessage(forwardMsg); err != nil {
+		if tracked {
+			p.pending.Delete(trackedKey)
+		}
+		return fmt.Errorf("transport: forward to upstream: %w", err)
+	}
+	return nil
 }
 
 func (p *StdioProxy) runServerLoop(
