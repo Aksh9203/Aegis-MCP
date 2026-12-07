@@ -7,6 +7,12 @@ session_limits:
   max_calls_per_session: 200
   approval_timeout_seconds: 45
 
+tool_guard:
+  enabled: true
+  poisoning_mode: block
+  max_description_length: 2000
+  pinning_mode: tofu
+
 rules:
   - id: deny-prod-env-in-dev
     description: Prevent local dev agents from targeting production environments

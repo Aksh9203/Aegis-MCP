@@ -139,6 +139,26 @@ rules: []
 `,
 			wantErr: "unsupported or missing version",
 		},
+		{
+			name: "invalid tool_guard poisoning_mode rejected",
+			yaml: `
+version: "1"
+tool_guard:
+  poisoning_mode: ignore_all
+rules: []
+`,
+			wantErr: "invalid tool_guard.poisoning_mode",
+		},
+		{
+			name: "invalid tool_guard pinning_mode rejected",
+			yaml: `
+version: "1"
+tool_guard:
+  pinning_mode: permissive
+rules: []
+`,
+			wantErr: "invalid tool_guard.pinning_mode",
+		},
 	}
 
 	for _, tc := range tests {

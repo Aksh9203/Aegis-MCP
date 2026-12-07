@@ -7,6 +7,12 @@ session_limits:
   max_calls_per_session: 100
   approval_timeout_seconds: 60
 
+tool_guard:
+  enabled: true
+  poisoning_mode: block
+  max_description_length: 2000
+  pinning_mode: strict
+
 rules:
   - id: deny-non-admin-prod-mutations
     description: Block non-admin callers from mutating or deleting production records

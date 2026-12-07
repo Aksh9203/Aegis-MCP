@@ -225,3 +225,101 @@ func TestCLIProxyWithPolicyConfigAndFailClosedStartup(t *testing.T) {
 		t.Fatalf("expected empty stdout on startup error, got %q", stdout.String())
 	}
 }
+
+func TestCLIPinSubcommandAndStrictLockfileProxy(t *testing.T) {
+	mockBin := buildBinary(t, "../../test/mockserver", "mockserver")
+	tmpDir := t.TempDir()
+	lockPath := filepath.Join(tmpDir, "tools.lock.json")
+
+	// 1. `aegis-mcp pin` refuses to pin a poisoned upstream server (fail-closed).
+	var pinErrOut, pinStdOut bytes.Buffer
+	poisonLock := filepath.Join(tmpDir, "poison.lock.json")
+	code := run(context.Background(), []string{
+		"pin", "--lockfile", poisonLock, "--server", "mock", "--", mockBin, "--simulate-poison",
+	}, strings.NewReader(""), &pinStdOut, &pinErrOut)
+	if code == 0 {
+		t.Fatalf("expected aegis-mcp pin to fail on poisoned manifest, stderr:\n%s", pinErrOut.String())
+	}
+
+	// 2. `aegis-mcp pin` pins clean mockserver tools to tools.lock.json.
+	pinErrOut.Reset()
+	code = run(context.Background(), []string{
+		"pin", "--lockfile", lockPath, "--server", "mock", "--", mockBin,
+	}, strings.NewReader(""), &pinStdOut, &pinErrOut)
+	if code != 0 {
+		t.Fatalf("expected aegis-mcp pin to succeed (code=0), got %d; stderr:\n%s", code, pinErrOut.String())
+	}
+
+	// 3. `aegis-mcp proxy --lockfile ...` in strict mode catches rug pull on 2nd tools/list.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var proxyErr bytes.Buffer
+
+	done := make(chan int, 1)
+	go func() {
+		c := run(context.Background(), []string{
+			"proxy", "--lockfile", lockPath, "--server", "mock", "--", mockBin, "--simulate-rugpull",
+		}, inR, outW, &proxyErr)
+		_ = outW.Close()
+		done <- c
+	}()
+
+	fw := protocol.NewFrameWriter(inW, protocol.DefaultMaxFrameSize)
+	fr := protocol.NewFrameReader(outR, protocol.DefaultMaxFrameSize)
+
+	// 1st tools/list matches pinned lockfile cleanly.
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`1`),
+		Method:  protocol.MethodToolsList,
+	}); err != nil {
+		t.Fatalf("write 1st tools/list: %v", err)
+	}
+	resp1, err := fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read 1st tools/list: %v", err)
+	}
+	list1, err := resp1.ParseToolsListResult()
+	if err != nil || len(list1.Tools) != 4 {
+		t.Fatalf("expected 4 pinned tools on 1st list, got %d (err=%v)", len(list1.Tools), err)
+	}
+
+	// 2nd tools/list triggers rug-pull on query_db.
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`2`),
+		Method:  protocol.MethodToolsList,
+	}); err != nil {
+		t.Fatalf("write 2nd tools/list: %v", err)
+	}
+	resp2, err := fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read 2nd tools/list: %v", err)
+	}
+	list2, err := resp2.ParseToolsListResult()
+	if err != nil || len(list2.Tools) != 3 {
+		t.Fatalf("expected 3 tools after rug-pull removal, got %d (err=%v)", len(list2.Tools), err)
+	}
+
+	// Calling rug-pulled query_db returns -32005.
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`3`),
+		Method:  protocol.MethodToolsCall,
+		Params:  json.RawMessage(`{"name":"query_db","arguments":{"sql":"SELECT 1"}}`),
+	}); err != nil {
+		t.Fatalf("write query_db call: %v", err)
+	}
+	resp3, err := fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read query_db resp: %v", err)
+	}
+	if resp3.Error == nil || resp3.Error.Code != protocol.ErrToolPoisoning {
+		t.Fatalf("expected ErrToolPoisoning (-32005), got %+v", resp3)
+	}
+
+	_ = inW.Close()
+	if code := <-done; code != 0 {
+		t.Fatalf("expected proxy exit 0, got %d; stderr:\n%s", code, proxyErr.String())
+	}
+}
