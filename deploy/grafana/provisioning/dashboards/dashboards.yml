@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: AegisMCP
+    orgId: 1
+    folder: Security
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 15
+    options:
+      path: /var/lib/grafana/dashboards

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Aksh9203/aegis-mcp/internal/audit"
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 )
 
@@ -476,5 +478,49 @@ func TestCLISingleBinaryServesEmbeddedDashboardAndHITL(t *testing.T) {
 	_ = stdin.Close()
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("aegis-mcp exited with error: %v", err)
+	}
+}
+
+func TestCLIAuditVerifySubcommand(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cli_audit.db")
+	store, err := audit.Open(dbPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := store.Append(context.Background(), audit.Entry{
+			SessionID: "sess-cli",
+			Server:    "mock",
+			Method:    protocol.MethodToolsCall,
+			ToolName:  "query_db",
+			Decision:  "ALLOW",
+			RuleID:    "r1",
+			LatencyMS: 1.2,
+		}); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	_ = store.Close()
+
+	// Valid chain exits 0.
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"audit-verify", "--db", dbPath}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), `"valid": true`) {
+		t.Fatalf("expected audit-verify exit 0 valid=true, got code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// Tamper row 4 -> audit-verify exits 1 and reports corrupted_row_id=4.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, _ = rawDB.Exec(`UPDATE audit_events SET decision = 'DENY' WHERE id = 4`)
+	_ = rawDB.Close()
+
+	out.Reset()
+	errOut.Reset()
+	code = run(context.Background(), []string{"audit-verify", "--db", dbPath}, strings.NewReader(""), &out, &errOut)
+	if code == 0 || !strings.Contains(out.String(), `"corrupted_row_id": 4`) {
+		t.Fatalf("expected audit-verify failure pinpointing row 4, got code=%d out=%s err=%s", code, out.String(), errOut.String())
 	}
 }

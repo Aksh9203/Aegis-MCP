@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/Aksh9203/aegis-mcp/internal/approval"
+	"github.com/Aksh9203/aegis-mcp/internal/audit"
 	"github.com/Aksh9203/aegis-mcp/internal/inspector"
 	"github.com/Aksh9203/aegis-mcp/internal/policy"
 	"github.com/Aksh9203/aegis-mcp/web"
@@ -30,7 +31,7 @@ import (
 const DefaultAddr = "127.0.0.1:8787"
 
 // Version reported by GET /api/health.
-const Version = "0.5.0"
+const Version = "0.6.0"
 
 // Config configures the embedded HTTP + WebSocket control-plane server.
 type Config struct {
@@ -38,6 +39,8 @@ type Config struct {
 	AuthToken      string
 	Broker         *approval.Broker
 	Hub            *approval.EventHub
+	AuditStore     *audit.Store
+	MetricsHandler http.Handler
 	PolicySnapshot func() *policy.PolicyConfig
 	PinnedTools    func() []inspector.PinnedToolView
 	StaticFS       fs.FS
@@ -104,8 +107,13 @@ func New(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/approvals/pending", s.withAuth(s.handleListPending))
 	mux.HandleFunc("POST /api/approvals/{id}/decision", s.withAuth(s.handleDecision))
 	mux.HandleFunc("GET /api/events", s.withAuth(s.handleEvents))
+	mux.HandleFunc("GET /api/audit", s.withAuth(s.handleAudit))
+	mux.HandleFunc("GET /api/audit/verify", s.withAuth(s.handleAuditVerify))
 	mux.HandleFunc("GET /api/policy", s.withAuth(s.handlePolicy))
 	mux.HandleFunc("GET /ws", s.withAuth(s.handleWS))
+	if cfg.MetricsHandler != nil {
+		mux.Handle("GET /metrics", cfg.MetricsHandler)
+	}
 	mux.Handle("/", s.spaHandler())
 
 	s.httpSrv = &http.Server{
@@ -214,6 +222,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"policy_loaded":     policyLoaded,
 		"default_action":    defaultAction,
 		"rule_count":        ruleCount,
+		"audit_enabled":     s.cfg.AuditStore != nil,
 	})
 }
 
@@ -295,6 +304,61 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"events": events,
 	})
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AuditStore == nil {
+		writeJSON(w, http.StatusOK, audit.QueryPage{
+			Entries: []audit.Entry{},
+			Total:   0,
+			Limit:   50,
+			Offset:  0,
+		})
+		return
+	}
+
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	offset, _ := strconv.Atoi(strings.TrimSpace(q.Get("offset")))
+
+	page, err := s.cfg.AuditStore.Query(r.Context(), audit.QueryFilter{
+		SessionID: q.Get("session_id"),
+		ToolName:  q.Get("tool"),
+		Decision:  q.Get("decision"),
+		RuleID:    q.Get("rule_id"),
+		Search:    q.Get("q"),
+		Limit:     limit,
+		Offset:    offset,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if page.Entries == nil {
+		page.Entries = []audit.Entry{}
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AuditStore == nil {
+		writeJSON(w, http.StatusOK, audit.VerifyResult{
+			Valid:     true,
+			TotalRows: 0,
+			Reason:    "audit store not enabled",
+		})
+		return
+	}
+	res, err := s.cfg.AuditStore.Verify(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	status := http.StatusOK
+	if !res.Valid {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, res)
 }
 
 func (s *Server) handlePolicy(w http.ResponseWriter, _ *http.Request) {

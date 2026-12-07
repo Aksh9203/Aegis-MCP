@@ -12,8 +12,9 @@ import {
 import { PendingApprovalsTab } from './components/PendingApprovalsTab';
 import { LiveTrafficTab } from './components/LiveTrafficTab';
 import { PolicyAndPinsTab } from './components/PolicyAndPinsTab';
+import { AuditLogTab } from './components/AuditLogTab';
 
-type Tab = 'approvals' | 'traffic' | 'policy';
+type Tab = 'approvals' | 'traffic' | 'policy' | 'audit';
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<Tab>('approvals');
@@ -317,6 +318,18 @@ export const App: React.FC = () => {
           >
             <span>Active Policy &amp; Pinned Tools</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('audit')}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'audit'
+                ? 'bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/40'
+                : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+            }`}
+          >
+            <span>Hash-Chained Audit Log</span>
+          </button>
         </nav>
 
         {/* Active View */}
@@ -327,6 +340,7 @@ export const App: React.FC = () => {
         {activeTab === 'policy' && (
           <PolicyAndPinsTab policy={policyCfg} pinnedTools={pinnedTools} />
         )}
+        {activeTab === 'audit' && <AuditLogTab authHeaders={authHeaders} />}
       </main>
     </div>
   );

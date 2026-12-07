@@ -142,15 +142,26 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 		}), nil
 	}
 
+	sessionID := m.sessionID
+	role := m.role
+	if ident, ok := transport.RequestIdentityFromContext(ctx); ok {
+		if ident.SessionID != "" {
+			sessionID = ident.SessionID
+		}
+		if ident.Role != "" {
+			role = ident.Role
+		}
+	}
+
 	// 1. Enforce atomic session call budget first to stop runaway loops immediately.
-	callCount, budgetErr := m.limiter.RecordSessionCall(m.sessionID)
+	callCount, budgetErr := m.limiter.RecordSessionCall(sessionID)
 	if budgetErr != nil {
 		m.logDecision("rate_limited", params.Name, "session-budget", budgetErr.Error())
 		m.emitDecision(params.Name, "RATE_LIMITED", "session-budget", budgetErr.Error(), time.Since(start), nil)
 		return transport.DecisionDeny, protocol.NewRateLimitedError(msg.ID, budgetErr.Error(), map[string]any{
 			"rule_id":    "session-budget",
 			"tool":       params.Name,
-			"session_id": m.sessionID,
+			"session_id": sessionID,
 			"call_count": callCount,
 		}), nil
 	}
@@ -161,8 +172,8 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 		ToolName: params.Name,
 		Args:     args,
 		Session: SessionContext{
-			ID:        m.sessionID,
-			Role:      m.role,
+			ID:        sessionID,
+			Role:      role,
 			CallCount: callCount,
 		},
 	})
@@ -176,7 +187,7 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 		}
 
 		// 4. Enforce per-rule token-bucket rate limit if configured on the matched rule.
-		if rlResp := m.enforceRuleRateLimit(msg.ID, params.Name, res); rlResp != nil {
+		if rlResp := m.enforceRuleRateLimit(msg.ID, sessionID, params.Name, res); rlResp != nil {
 			m.emitDecision(params.Name, "RATE_LIMITED", res.RuleID, rlResp.Error.Message, time.Since(start), nil)
 			return transport.DecisionDeny, rlResp, nil
 		}
@@ -205,12 +216,12 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 
 		timeout := time.Duration(m.engine.Config().SessionLimits.ApprovalTimeoutSeconds) * time.Second
 		outcome, apErr := m.approvalFunc(ctx, ApprovalRequest{
-			SessionID: m.sessionID,
+			SessionID: sessionID,
 			Server:    m.serverName,
 			ToolName:  params.Name,
 			RuleID:    res.RuleID,
 			Reason:    res.Reason,
-			Role:      m.role,
+			Role:      role,
 			Arguments: args,
 			SQL:       extractSQLPreview(args),
 			Timeout:   timeout,
@@ -255,7 +266,7 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 		}
 
 		// Operator approved: enforce per-rule rate limit before forwarding upstream.
-		if rlResp := m.enforceRuleRateLimit(msg.ID, params.Name, res); rlResp != nil {
+		if rlResp := m.enforceRuleRateLimit(msg.ID, sessionID, params.Name, res); rlResp != nil {
 			m.emitDecision(params.Name, "RATE_LIMITED", res.RuleID, rlResp.Error.Message, time.Since(start), nil)
 			return transport.DecisionDeny, rlResp, nil
 		}
@@ -327,7 +338,7 @@ func (m *Middleware) enforceSQLGuard(id []byte, toolName string, args map[string
 	return nil
 }
 
-func (m *Middleware) enforceRuleRateLimit(id []byte, toolName string, res EvalResult) *protocol.Message {
+func (m *Middleware) enforceRuleRateLimit(id []byte, sessionID, toolName string, res EvalResult) *protocol.Message {
 	if res.MatchedRule == nil || res.MatchedRule.RateLimit == nil {
 		return nil
 	}
@@ -335,12 +346,12 @@ func (m *Middleware) enforceRuleRateLimit(id []byte, toolName string, res EvalRe
 	if scopeKey == "" {
 		scopeKey = toolName
 	}
-	if rlErr := m.limiter.AllowRule(m.sessionID, scopeKey, *res.MatchedRule.RateLimit); rlErr != nil {
+	if rlErr := m.limiter.AllowRule(sessionID, scopeKey, *res.MatchedRule.RateLimit); rlErr != nil {
 		m.logDecision("rate_limited", toolName, res.RuleID, rlErr.Error())
 		return protocol.NewRateLimitedError(id, rlErr.Error(), map[string]any{
 			"rule_id":    res.RuleID,
 			"tool":       toolName,
-			"session_id": m.sessionID,
+			"session_id": sessionID,
 		})
 	}
 	return nil
