@@ -19,6 +19,7 @@ import (
 	"github.com/Aksh9203/aegis-mcp/internal/inspector"
 	"github.com/Aksh9203/aegis-mcp/internal/policy"
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
+	"github.com/Aksh9203/aegis-mcp/internal/redactor"
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
 )
 
@@ -101,7 +102,8 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			MaxDescriptionLength: policy.DefaultMaxDescriptionLength,
 			PinningMode:          policy.PinningModeStrict,
 		}
-		policyMW transport.Middleware
+		redactorCfg redactor.Config
+		policyMW    transport.Middleware
 	)
 
 	if strings.TrimSpace(*configPath) != "" {
@@ -117,12 +119,20 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 
 		toolGuard = cfg.ToolGuard
+		redactorCfg = redactor.Config{
+			Enabled:          cfg.Redactor.Enabled,
+			EntropyEnabled:   cfg.Redactor.EntropyEnabled,
+			EntropyThreshold: cfg.Redactor.EntropyThreshold,
+			EntropyMinLength: cfg.Redactor.EntropyMinLength,
+			Allowlist:        cfg.Redactor.Allowlist,
+		}
 
 		pmw, err := policy.NewMiddleware(engine, nil, policy.MiddlewareOptions{
 			SessionID:  strings.TrimSpace(*sessionID),
 			Role:       strings.TrimSpace(*role),
 			ServerName: srvName,
 			Logger:     logger,
+			SQLGuard:   inspector.NewSQLGuardFunc(inspector.NewSQLInspector()),
 		})
 		if err != nil {
 			logger.Error("failed to initialize policy middleware", "error", err)
@@ -189,6 +199,22 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		middlewares = append(middlewares, policyMW)
 	}
 
+	if redactorCfg.IsEnabled() {
+		red, err := redactor.New(redactorCfg)
+		if err != nil {
+			logger.Error("failed to initialize response redactor (fail-closed startup)", "error", err)
+			return 1
+		}
+		redMW, err := redactor.NewMiddleware(red, redactor.MiddlewareOptions{
+			Logger: logger,
+		})
+		if err != nil {
+			logger.Error("failed to initialize response redactor middleware", "error", err)
+			return 1
+		}
+		middlewares = append(middlewares, redMW)
+	}
+
 	proxy, err := transport.NewStdioProxy(transport.StdioConfig{
 		Command:      upstreamArgs[0],
 		Args:         upstreamArgs[1:],
@@ -197,7 +223,7 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Stderr:       stderr,
 		MaxFrameSize: *maxFrameSize,
 		Logger:       logger,
-		Middleware:   transport.Chain(middlewares...),
+		Middlewares:  middlewares,
 	})
 	if err != nil {
 		logger.Error("failed to initialize stdio proxy", "error", err)

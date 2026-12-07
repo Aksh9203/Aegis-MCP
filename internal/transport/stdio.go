@@ -161,6 +161,7 @@ type StdioConfig struct {
 	ShutdownTimeout time.Duration
 	Logger          *slog.Logger
 	Middleware      Middleware
+	Middlewares     []Middleware
 }
 
 // StdioProxy transparently bridges an MCP client and a spawned upstream MCP
@@ -200,10 +201,12 @@ func NewStdioProxy(cfg StdioConfig) (*StdioProxy, error) {
 		logger = slog.New(slog.NewJSONHandler(sw, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	}
 
-	mw := cfg.Middleware
-	if mw == nil {
-		mw = Hooks{}
+	var chain []Middleware
+	if cfg.Middleware != nil {
+		chain = append(chain, cfg.Middleware)
 	}
+	chain = append(chain, cfg.Middlewares...)
+	mw := Chain(chain...)
 
 	return &StdioProxy{
 		cfg:     cfg,

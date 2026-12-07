@@ -174,12 +174,12 @@ func TestCLIProxyWithPolicyConfigAndFailClosedStartup(t *testing.T) {
 	fw := protocol.NewFrameWriter(inW, protocol.DefaultMaxFrameSize)
 	fr := protocol.NewFrameReader(outR, protocol.DefaultMaxFrameSize)
 
-	// Allowed tool: query_db.
+	// Allowed tool: safe bounded query_db (dev-default.yaml enforces sql_guard require_limit=true).
 	if err := fw.WriteMessage(&protocol.Message{
 		JSONRPC: protocol.JSONRPCVersion,
 		ID:      json.RawMessage(`1`),
 		Method:  protocol.MethodToolsCall,
-		Params:  json.RawMessage(`{"name":"query_db","arguments":{"sql":"SELECT 1"}}`),
+		Params:  json.RawMessage(`{"name":"query_db","arguments":{"sql":"SELECT id, name FROM users LIMIT 10"}}`),
 	}); err != nil {
 		t.Fatalf("write query_db: %v", err)
 	}
@@ -188,7 +188,24 @@ func TestCLIProxyWithPolicyConfigAndFailClosedStartup(t *testing.T) {
 		t.Fatalf("read query_db resp: %v", err)
 	}
 	if resp.Error != nil {
-		t.Fatalf("expected query_db allowed, got %+v", resp.Error)
+		t.Fatalf("expected safe query_db allowed, got %+v", resp.Error)
+	}
+
+	// Denied SQL: unbounded SELECT * blocked by sql_guard inside CLI pipeline.
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`10`),
+		Method:  protocol.MethodToolsCall,
+		Params:  json.RawMessage(`{"name":"query_db","arguments":{"sql":"SELECT * FROM users"}}`),
+	}); err != nil {
+		t.Fatalf("write unbounded query_db: %v", err)
+	}
+	resp, err = fr.ReadMessage()
+	if err != nil {
+		t.Fatalf("read unbounded query_db resp: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != protocol.ErrPolicyDenied {
+		t.Fatalf("expected ErrPolicyDenied (-32003) for unbounded SELECT *, got %+v", resp)
 	}
 
 	// Denied tool: read_file targeting ~/.ssh/id_rsa blocked by deny-ssh-or-env-reads.

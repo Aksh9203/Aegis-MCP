@@ -6,10 +6,15 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
 )
+
+// SQLGuardFunc evaluates a tool call's arguments against a rule's SQLGuardConfig.
+// Injected by callers (e.g. inspector.NewSQLGuardFunc) to avoid circular imports.
+type SQLGuardFunc func(args map[string]any, cfg SQLGuardConfig) (allowed bool, violations []string, err error)
 
 // MiddlewareOptions configures the policy enforcement transport.Middleware.
 type MiddlewareOptions struct {
@@ -17,6 +22,7 @@ type MiddlewareOptions struct {
 	Role       string
 	ServerName string
 	Logger     *slog.Logger
+	SQLGuard   SQLGuardFunc
 }
 
 // Middleware adapts a compiled policy.Engine and policy.Limiter to the
@@ -24,6 +30,7 @@ type MiddlewareOptions struct {
 type Middleware struct {
 	engine     *Engine
 	limiter    *Limiter
+	sqlGuard   SQLGuardFunc
 	sessionID  string
 	role       string
 	serverName string
@@ -46,6 +53,7 @@ func NewMiddleware(engine *Engine, limiter *Limiter, opts MiddlewareOptions) (*M
 	return &Middleware{
 		engine:     engine,
 		limiter:    limiter,
+		sqlGuard:   opts.SQLGuard,
 		sessionID:  sessionID,
 		role:       opts.Role,
 		serverName: opts.ServerName,
@@ -111,7 +119,12 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 
 	switch res.Action {
 	case ActionAllow:
-		// 3. Enforce per-rule token-bucket rate limit if configured on the matched rule.
+		// 3. Enforce deep SQL AST guardrails if enabled on the matched rule.
+		if denyResp := m.enforceSQLGuard(msg.ID, params.Name, args, res); denyResp != nil {
+			return transport.DecisionDeny, denyResp, nil
+		}
+
+		// 4. Enforce per-rule token-bucket rate limit if configured on the matched rule.
 		if res.MatchedRule != nil && res.MatchedRule.RateLimit != nil {
 			scopeKey := res.RuleID
 			if scopeKey == "" {
@@ -130,6 +143,10 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 		return transport.DecisionAllow, msg, nil
 
 	case ActionRequireApproval:
+		// Still enforce SQL guardrails before approval so forbidden SQL is hard-denied immediately.
+		if denyResp := m.enforceSQLGuard(msg.ID, params.Name, args, res); denyResp != nil {
+			return transport.DecisionDeny, denyResp, nil
+		}
 		// Fail closed until Phase 5 Human-in-the-Loop approval gateway is wired.
 		reason := fmt.Sprintf("tool %q requires human approval by rule %q (fail-closed: approval gateway not active)", params.Name, res.RuleID)
 		m.logDecision("require_approval_denied", params.Name, res.RuleID, reason)
@@ -161,6 +178,39 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 // OnServerMessage passes upstream messages through unchanged in Phase 2.
 func (m *Middleware) OnServerMessage(_ context.Context, _ *protocol.Message, msg *protocol.Message) (*protocol.Message, error) {
 	return msg, nil
+}
+
+func (m *Middleware) enforceSQLGuard(id []byte, toolName string, args map[string]any, res EvalResult) *protocol.Message {
+	if res.MatchedRule == nil || res.MatchedRule.SQLGuard == nil || !res.MatchedRule.SQLGuard.Enabled {
+		return nil
+	}
+	if m.sqlGuard == nil {
+		reason := fmt.Sprintf("sql_guard enabled on rule %q but no SQL inspector configured (fail-closed)", res.RuleID)
+		m.logDecision("sql_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id": res.RuleID,
+			"tool":    toolName,
+		})
+	}
+	allowed, violations, err := m.sqlGuard(args, *res.MatchedRule.SQLGuard)
+	if err != nil {
+		reason := fmt.Sprintf("sql_guard evaluation error (fail-closed): %v", err)
+		m.logDecision("sql_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id": res.RuleID,
+			"tool":    toolName,
+		})
+	}
+	if !allowed {
+		reason := fmt.Sprintf("SQL AST guardrail denied query on rule %q: %s", res.RuleID, strings.Join(violations, "; "))
+		m.logDecision("sql_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id":        res.RuleID,
+			"tool":           toolName,
+			"sql_violations": violations,
+		})
+	}
+	return nil
 }
 
 func (m *Middleware) logDecision(outcome, tool, ruleID, reason string) {
