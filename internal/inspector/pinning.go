@@ -352,6 +352,57 @@ func (p *Pinner) IsToolPinnedForCall(toolName string) (bool, string) {
 	return true, ""
 }
 
+// PinnedToolView is a read-only summary of a pinned tool for the control-plane UI.
+type PinnedToolView struct {
+	Server      string `json:"server"`
+	ToolName    string `json:"tool_name"`
+	SHA256      string `json:"sha256"`
+	Description string `json:"description,omitempty"`
+	PinnedAt    string `json:"pinned_at,omitempty"`
+	Source      string `json:"source"`
+}
+
+// Snapshot returns all currently pinned tools from both the lockfile and active session.
+func (p *Pinner) Snapshot() []PinnedToolView {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	seen := make(map[string]struct{})
+	var out []PinnedToolView
+
+	if p.hasLockfile && p.lock != nil {
+		if tools, ok := p.lock.Servers[p.serverName]; ok {
+			for name, entry := range tools {
+				seen[name] = struct{}{}
+				out = append(out, PinnedToolView{
+					Server:      p.serverName,
+					ToolName:    name,
+					SHA256:      entry.SHA256,
+					Description: entry.Description,
+					PinnedAt:    entry.PinnedAt,
+					Source:      "lockfile",
+				})
+			}
+		}
+	}
+
+	for name, hash := range p.sessionHash {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		out = append(out, PinnedToolView{
+			Server:   p.serverName,
+			ToolName: name,
+			SHA256:   hash,
+			Source:   "session",
+		})
+	}
+	return out
+}
+
 // PinAll computes canonical hashes for every tool and saves them to the lockfile.
 func PinAll(lockfilePath, serverName string, tools []protocol.ToolDefinition) (*Lockfile, error) {
 	lf, err := LoadLockfile(lockfilePath)
