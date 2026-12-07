@@ -2,17 +2,21 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/Aksh9203/aegis-mcp/internal/inspector"
 	"github.com/Aksh9203/aegis-mcp/internal/policy"
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
@@ -35,6 +39,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	switch args[0] {
 	case "proxy":
 		return runProxy(ctx, args[1:], stdin, stdout, stderr)
+	case "pin":
+		return runPin(ctx, args[1:], stderr)
 	case "-h", "--help", "help":
 		printUsage(stderr)
 		return 0
@@ -51,8 +57,11 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 
 	configPath := fs.String("config", "", "path to declarative YAML policy config")
 	role := fs.String("role", "developer", "caller role exposed to CEL rules as session.role")
-	serverName := fs.String("server", "", "logical upstream server name exposed to CEL rules as server (defaults to upstream command basename)")
+	serverName := fs.String("server", "", "logical upstream server name exposed to CEL rules and lockfile (defaults to upstream command basename)")
 	sessionID := fs.String("session-id", "", "optional session identifier (auto-generated if omitted)")
+	lockfilePath := fs.String("lockfile", "", "path to SHA-256 tool pinning lockfile (e.g. tools.lock.json)")
+	trustOnFirstUse := fs.Bool("trust-on-first-use", false, "enable trust-on-first-use (TOFU) pinning when using --lockfile")
+	poisoningModeFlag := fs.String("poisoning-mode", "", "tool-poisoning mode override (block or sanitize)")
 	logLevelStr := fs.String("log-level", "info", "log level (debug, info, warn, error)")
 	maxFrameSize := fs.Int("max-frame-size", protocol.DefaultMaxFrameSize, "maximum JSON-RPC frame size in bytes")
 
@@ -80,7 +89,21 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Level: level,
 	}))
 
-	var mw transport.Middleware
+	srvName := strings.TrimSpace(*serverName)
+	if srvName == "" {
+		srvName = filepath.Base(upstreamArgs[0])
+	}
+
+	var (
+		middlewares []transport.Middleware
+		toolGuard   = policy.ToolGuardConfig{
+			PoisoningMode:        policy.PoisoningModeBlock,
+			MaxDescriptionLength: policy.DefaultMaxDescriptionLength,
+			PinningMode:          policy.PinningModeStrict,
+		}
+		policyMW transport.Middleware
+	)
+
 	if strings.TrimSpace(*configPath) != "" {
 		cfg, err := policy.LoadConfig(*configPath)
 		if err != nil {
@@ -93,12 +116,9 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			return 1
 		}
 
-		srvName := strings.TrimSpace(*serverName)
-		if srvName == "" {
-			srvName = filepath.Base(upstreamArgs[0])
-		}
+		toolGuard = cfg.ToolGuard
 
-		policyMW, err := policy.NewMiddleware(engine, nil, policy.MiddlewareOptions{
+		pmw, err := policy.NewMiddleware(engine, nil, policy.MiddlewareOptions{
 			SessionID:  strings.TrimSpace(*sessionID),
 			Role:       strings.TrimSpace(*role),
 			ServerName: srvName,
@@ -108,7 +128,7 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			logger.Error("failed to initialize policy middleware", "error", err)
 			return 1
 		}
-		mw = policyMW
+		policyMW = pmw
 
 		logger.Info("policy engine loaded",
 			"config", *configPath,
@@ -116,8 +136,57 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			"default_action", string(cfg.DefaultAction),
 			"role", strings.TrimSpace(*role),
 			"server", srvName,
-			"session_id", policyMW.SessionID(),
+			"session_id", pmw.SessionID(),
 		)
+	}
+
+	// Apply CLI flag overrides on top of policy.ToolGuard defaults.
+	if lf := strings.TrimSpace(*lockfilePath); lf != "" {
+		toolGuard.Lockfile = lf
+	}
+	if *trustOnFirstUse {
+		toolGuard.PinningMode = policy.PinningModeTOFU
+	}
+	if pm := strings.TrimSpace(*poisoningModeFlag); pm != "" {
+		mode := policy.ToolPoisoningMode(strings.ToLower(pm))
+		if !mode.IsValid() {
+			logger.Error("invalid --poisoning-mode flag (fail-closed startup)", "poisoning_mode", pm)
+			return 2
+		}
+		toolGuard.PoisoningMode = mode
+	}
+
+	if toolGuard.IsEnabled() {
+		scanner, err := inspector.NewPoisoningScanner(inspector.PoisoningScannerConfig{
+			Mode:                 toolGuard.PoisoningMode,
+			MaxDescriptionLength: toolGuard.MaxDescriptionLength,
+		})
+		if err != nil {
+			logger.Error("failed to initialize poisoning scanner (fail-closed startup)", "error", err)
+			return 1
+		}
+		pinner, err := inspector.NewPinner(inspector.PinnerConfig{
+			LockfilePath: toolGuard.Lockfile,
+			ServerName:   srvName,
+			Mode:         toolGuard.PinningMode,
+		})
+		if err != nil {
+			logger.Error("failed to initialize tool pinner (fail-closed startup)", "error", err)
+			return 1
+		}
+		inspectorMW, err := inspector.NewMiddleware(scanner, pinner, inspector.MiddlewareOptions{
+			ServerName: srvName,
+			Logger:     logger,
+		})
+		if err != nil {
+			logger.Error("failed to initialize tool inspector middleware", "error", err)
+			return 1
+		}
+		middlewares = append(middlewares, inspectorMW)
+	}
+
+	if policyMW != nil {
+		middlewares = append(middlewares, policyMW)
 	}
 
 	proxy, err := transport.NewStdioProxy(transport.StdioConfig{
@@ -128,7 +197,7 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Stderr:       stderr,
 		MaxFrameSize: *maxFrameSize,
 		Logger:       logger,
-		Middleware:   mw,
+		Middleware:   transport.Chain(middlewares...),
 	})
 	if err != nil {
 		logger.Error("failed to initialize stdio proxy", "error", err)
@@ -144,6 +213,188 @@ func runProxy(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return 1
 	}
 	return 0
+}
+
+func runPin(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	lockfilePath := fs.String("lockfile", "tools.lock.json", "path to write canonical tool SHA-256 lockfile")
+	serverName := fs.String("server", "", "logical upstream server name (defaults to upstream command basename)")
+	maxDescLen := fs.Int("max-description-length", policy.DefaultMaxDescriptionLength, "maximum allowed tool description length")
+	timeout := fs.Duration("timeout", 15*time.Second, "timeout for upstream MCP handshake and tools/list")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	upstreamArgs := fs.Args()
+	if len(upstreamArgs) == 0 {
+		fmt.Fprintln(stderr, "aegis-mcp pin: missing upstream command (usage: aegis-mcp pin [--lockfile tools.lock.json] -- <command> [args...])")
+		return 2
+	}
+
+	logger := slog.New(slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	scanner, err := inspector.NewPoisoningScanner(inspector.PoisoningScannerConfig{
+		Mode:                 policy.PoisoningModeBlock,
+		MaxDescriptionLength: *maxDescLen,
+	})
+	if err != nil {
+		logger.Error("invalid scanner configuration", "error", err)
+		return 2
+	}
+
+	srvName := strings.TrimSpace(*serverName)
+	if srvName == "" {
+		srvName = filepath.Base(upstreamArgs[0])
+	}
+
+	pinCtx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+
+	tools, err := fetchUpstreamTools(pinCtx, upstreamArgs[0], upstreamArgs[1:], stderr)
+	if err != nil {
+		logger.Error("failed to fetch tools/list from upstream server", "error", err)
+		return 1
+	}
+
+	// Refuse to pin any poisoned tool (fail-closed).
+	for _, tool := range tools {
+		scan := scanner.Inspect(tool)
+		if scan.Poisoned {
+			logger.Error("refusing to pin poisoned tool manifest (fail-closed)",
+				"tool", tool.Name,
+				"findings", len(scan.Findings),
+				"first_rule", scan.Findings[0].Rule,
+				"detail", scan.Findings[0].Detail,
+			)
+			return 1
+		}
+	}
+
+	if _, err := inspector.PinAll(*lockfilePath, srvName, tools); err != nil {
+		logger.Error("failed to write lockfile", "lockfile", *lockfilePath, "error", err)
+		return 1
+	}
+
+	logger.Info("pinned MCP tool manifest successfully",
+		"lockfile", *lockfilePath,
+		"server", srvName,
+		"tools_pinned", len(tools),
+	)
+	return 0
+}
+
+func fetchUpstreamTools(ctx context.Context, command string, args []string, stderr io.Writer) ([]protocol.ToolDefinition, error) {
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Stderr = stderr
+	cmd.WaitDelay = 3 * time.Second
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("open stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("open stdout pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start upstream %q: %w", command, err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	fw := protocol.NewFrameWriter(stdin, protocol.DefaultMaxFrameSize)
+	fr := protocol.NewFrameReader(stdout, protocol.DefaultMaxFrameSize)
+
+	// 1. initialize
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      json.RawMessage(`1`),
+		Method:  protocol.MethodInitialize,
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"aegis-mcp-pin","version":"0.1.0"}}`),
+	}); err != nil {
+		return nil, fmt.Errorf("send initialize: %w", err)
+	}
+	initResp, err := readMatchingResponse(fr, "1")
+	if err != nil {
+		return nil, fmt.Errorf("read initialize response: %w", err)
+	}
+	if initResp.Error != nil {
+		return nil, fmt.Errorf("initialize failed: %s", initResp.Error.Error())
+	}
+
+	// 2. notifications/initialized
+	if err := fw.WriteMessage(&protocol.Message{
+		JSONRPC: protocol.JSONRPCVersion,
+		Method:  protocol.MethodInitialized,
+	}); err != nil {
+		return nil, fmt.Errorf("send initialized notification: %w", err)
+	}
+
+	// 3. tools/list (follow nextCursor if paginated)
+	var allTools []protocol.ToolDefinition
+	cursor := ""
+	reqNum := 2
+	for {
+		reqID := fmt.Sprintf("%d", reqNum)
+		reqNum++
+
+		msg := &protocol.Message{
+			JSONRPC: protocol.JSONRPCVersion,
+			ID:      json.RawMessage(reqID),
+			Method:  protocol.MethodToolsList,
+		}
+		if cursor != "" {
+			paramsBytes, _ := json.Marshal(map[string]string{"cursor": cursor})
+			msg.Params = paramsBytes
+		}
+
+		if err := fw.WriteMessage(msg); err != nil {
+			return nil, fmt.Errorf("send tools/list: %w", err)
+		}
+		resp, err := readMatchingResponse(fr, reqID)
+		if err != nil {
+			return nil, fmt.Errorf("read tools/list response: %w", err)
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("tools/list failed: %s", resp.Error.Error())
+		}
+		listRes, err := resp.ParseToolsListResult()
+		if err != nil {
+			return nil, err
+		}
+		allTools = append(allTools, listRes.Tools...)
+
+		if listRes.NextCursor == "" {
+			break
+		}
+		cursor = listRes.NextCursor
+	}
+
+	_ = stdin.Close()
+	return allTools, nil
+}
+
+func readMatchingResponse(fr *protocol.FrameReader, wantID string) (*protocol.Message, error) {
+	for {
+		msg, err := fr.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		if msg.IsResponse() {
+			if id, ok := msg.NormalizedID(); ok && id == wantID {
+				return msg, nil
+			}
+		}
+	}
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {
@@ -163,5 +414,6 @@ func parseLogLevel(raw string) (slog.Level, error) {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  aegis-mcp proxy [--config policy.yaml] [--role developer] [--server name] [--log-level info] -- <upstream-cmd> [args...]")
+	fmt.Fprintln(w, "  aegis-mcp proxy [--config policy.yaml] [--role developer] [--lockfile tools.lock.json] [--trust-on-first-use] [--poisoning-mode block|sanitize] -- <upstream-cmd> [args...]")
+	fmt.Fprintln(w, "  aegis-mcp pin   [--lockfile tools.lock.json] [--server name] -- <upstream-cmd> [args...]")
 }

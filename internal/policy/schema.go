@@ -18,6 +18,62 @@ const SupportedSchemaVersion = "1"
 // DefaultApprovalTimeoutSeconds is applied when approval_timeout_seconds is omitted.
 const DefaultApprovalTimeoutSeconds = 60
 
+// DefaultMaxDescriptionLength is the default maximum allowed tool description length in runes.
+const DefaultMaxDescriptionLength = 2000
+
+// ToolPoisoningMode controls how the Tool Manifest Scanner responds to detected injections.
+type ToolPoisoningMode string
+
+const (
+	PoisoningModeBlock    ToolPoisoningMode = "block"
+	PoisoningModeSanitize ToolPoisoningMode = "sanitize"
+)
+
+// IsValid reports whether m is a recognized ToolPoisoningMode.
+func (m ToolPoisoningMode) IsValid() bool {
+	switch m {
+	case PoisoningModeBlock, PoisoningModeSanitize:
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolPinningMode controls how unpinned tools are handled when a lockfile is configured.
+type ToolPinningMode string
+
+const (
+	PinningModeStrict ToolPinningMode = "strict"
+	PinningModeTOFU   ToolPinningMode = "tofu"
+)
+
+// IsValid reports whether m is a recognized ToolPinningMode.
+func (m ToolPinningMode) IsValid() bool {
+	switch m {
+	case PinningModeStrict, PinningModeTOFU:
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolGuardConfig configures tool-poisoning scanning and SHA-256 tools/list pinning.
+type ToolGuardConfig struct {
+	Enabled              *bool             `yaml:"enabled,omitempty"`
+	PoisoningMode        ToolPoisoningMode `yaml:"poisoning_mode,omitempty"`
+	MaxDescriptionLength int               `yaml:"max_description_length,omitempty"`
+	Lockfile             string            `yaml:"lockfile,omitempty"`
+	PinningMode          ToolPinningMode   `yaml:"pinning_mode,omitempty"`
+}
+
+// IsEnabled reports whether ToolGuard is active (defaults to true when omitted).
+func (t ToolGuardConfig) IsEnabled() bool {
+	if t.Enabled == nil {
+		return true
+	}
+	return *t.Enabled
+}
+
 // Action defines the decision taken when a policy rule matches (or as default_action).
 type Action string
 
@@ -39,10 +95,11 @@ func (a Action) IsValid() bool {
 
 // PolicyConfig represents the top-level declarative YAML policy file.
 type PolicyConfig struct {
-	Version       string        `yaml:"version"`
-	DefaultAction Action        `yaml:"default_action"`
-	SessionLimits SessionLimits `yaml:"session_limits"`
-	Rules         []Rule        `yaml:"rules"`
+	Version       string          `yaml:"version"`
+	DefaultAction Action          `yaml:"default_action"`
+	SessionLimits SessionLimits   `yaml:"session_limits"`
+	ToolGuard     ToolGuardConfig `yaml:"tool_guard,omitempty"`
+	Rules         []Rule          `yaml:"rules"`
 }
 
 // SessionLimits configures per-session guardrails and fail-closed timeouts.
@@ -162,6 +219,25 @@ func (c *PolicyConfig) Validate() error {
 	}
 	if c.SessionLimits.ApprovalTimeoutSeconds == 0 {
 		c.SessionLimits.ApprovalTimeoutSeconds = DefaultApprovalTimeoutSeconds
+	}
+
+	if strings.TrimSpace(string(c.ToolGuard.PoisoningMode)) == "" {
+		c.ToolGuard.PoisoningMode = PoisoningModeBlock
+	}
+	if !c.ToolGuard.PoisoningMode.IsValid() {
+		return fmt.Errorf("policy: invalid tool_guard.poisoning_mode %q (expected block or sanitize)", c.ToolGuard.PoisoningMode)
+	}
+	if c.ToolGuard.MaxDescriptionLength < 0 {
+		return fmt.Errorf("policy: tool_guard.max_description_length must be >= 0, got %d", c.ToolGuard.MaxDescriptionLength)
+	}
+	if c.ToolGuard.MaxDescriptionLength == 0 {
+		c.ToolGuard.MaxDescriptionLength = DefaultMaxDescriptionLength
+	}
+	if strings.TrimSpace(string(c.ToolGuard.PinningMode)) == "" {
+		c.ToolGuard.PinningMode = PinningModeStrict
+	}
+	if !c.ToolGuard.PinningMode.IsValid() {
+		return fmt.Errorf("policy: invalid tool_guard.pinning_mode %q (expected strict or tofu)", c.ToolGuard.PinningMode)
 	}
 
 	seenIDs := make(map[string]struct{}, len(c.Rules))
