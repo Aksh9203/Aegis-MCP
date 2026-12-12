@@ -11,16 +11,18 @@ import (
 
 // MiddlewareOptions configures the response-side Redactor transport.Middleware.
 type MiddlewareOptions struct {
-	Logger      *slog.Logger
-	OnRedaction func(toolName string, summary RedactionSummary)
+	Logger                 *slog.Logger
+	OnRedaction            func(toolName string, summary RedactionSummary)
+	OnRedactionWithContext func(ctx context.Context, toolName string, summary RedactionSummary)
 }
 
 // Middleware intercepts upstream MCP tools/call responses and redacts secrets
 // and PII before any response bytes are delivered to the LLM client.
 type Middleware struct {
-	redactor    *Redactor
-	logger      *slog.Logger
-	onRedaction func(toolName string, summary RedactionSummary)
+	redactor        *Redactor
+	logger          *slog.Logger
+	onRedaction     func(toolName string, summary RedactionSummary)
+	onRedactionCtx  func(ctx context.Context, toolName string, summary RedactionSummary)
 }
 
 // NewMiddleware creates a response-redaction transport.Middleware.
@@ -33,9 +35,10 @@ func NewMiddleware(r *Redactor, opts MiddlewareOptions) (*Middleware, error) {
 		}
 	}
 	return &Middleware{
-		redactor:    r,
-		logger:      opts.Logger,
-		onRedaction: opts.OnRedaction,
+		redactor:       r,
+		logger:         opts.Logger,
+		onRedaction:    opts.OnRedaction,
+		onRedactionCtx: opts.OnRedactionWithContext,
 	}, nil
 }
 
@@ -47,7 +50,7 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 // OnServerMessage redacts all string fields inside MCP tools/call responses
 // (including result.content[].text). If redaction fails on malformed JSON, it
 // fails closed and prevents unredacted upstream bytes from reaching the client.
-func (m *Middleware) OnServerMessage(_ context.Context, origReq *protocol.Message, msg *protocol.Message) (*protocol.Message, error) {
+func (m *Middleware) OnServerMessage(ctx context.Context, origReq *protocol.Message, msg *protocol.Message) (*protocol.Message, error) {
 	if msg == nil || !msg.IsResponse() || msg.Error != nil {
 		return msg, nil
 	}
@@ -78,6 +81,9 @@ func (m *Middleware) OnServerMessage(_ context.Context, origReq *protocol.Messag
 	}
 	if m.onRedaction != nil {
 		m.onRedaction(toolName, summary)
+	}
+	if m.onRedactionCtx != nil {
+		m.onRedactionCtx(ctx, toolName, summary)
 	}
 
 	out := msg.Clone()

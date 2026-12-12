@@ -13,6 +13,33 @@ tool_guard:
   max_description_length: 2000
   pinning_mode: strict
 
+response_guard:
+  enabled: true
+  mode: block
+
+taint_guard:
+  enabled: true
+  taint_on_redaction: true
+  taint_on_injection: true
+  source_tools:
+    - "query_*"
+    - "postgres_query*"
+    - "read_file"
+  sink_tools:
+    - "send_email"
+    - "http_*"
+    - "fetch_*"
+    - "create_issue"
+    - "create_pull_request"
+    - "git_push"
+  on_tainted_sink: require_approval
+
+argument_guard:
+  enabled: true
+  reject_unknown_properties: true
+  max_argument_bytes: 65536
+  max_string_length: 16384
+
 rules:
   - id: deny-non-admin-prod-mutations
     description: Block non-admin callers from mutating or deleting production records

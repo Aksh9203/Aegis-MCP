@@ -196,6 +196,48 @@ func (s *PoisoningScanner) Sanitize(tool protocol.ToolDefinition) (protocol.Tool
 	return out, nil
 }
 
+// InspectJSONResponse recursively scans all string values inside a tools/call
+// JSON response payload (e.g. result.content[].text) for indirect prompt
+// injections, hidden instruction tags, and invisible Unicode steganography.
+func (s *PoisoningScanner) InspectJSONResponse(raw json.RawMessage) ([]Finding, error) {
+	if s == nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("inspector: parse response JSON for injection scan (fail-closed): %w", err)
+	}
+	var findings []Finding
+	s.walkJSON("result", parsed, &findings)
+	return findings, nil
+}
+
+// SanitizeJSONResponse recursively strips indirect prompt-injection tags,
+// exfiltration phrases, and invisible Unicode characters from all string values
+// inside a tools/call JSON response payload while preserving JSON structure.
+func (s *PoisoningScanner) SanitizeJSONResponse(raw json.RawMessage) (json.RawMessage, error) {
+	if s == nil || len(bytes.TrimSpace(raw)) == 0 {
+		return raw, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("inspector: parse response JSON for sanitization (fail-closed): %w", err)
+	}
+	cleaned, err := s.sanitizeJSONValue(parsed)
+	if err != nil {
+		return nil, err
+	}
+	out, err := json.Marshal(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("inspector: marshal sanitized response JSON: %w", err)
+	}
+	return out, nil
+}
+
 func (s *PoisoningScanner) scanText(field, text string, findings *[]Finding) {
 	if text == "" {
 		return

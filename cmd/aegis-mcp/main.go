@@ -99,9 +99,14 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 			MaxDescriptionLength: policy.DefaultMaxDescriptionLength,
 			PinningMode:          policy.PinningModeStrict,
 		}
-		redactorCfg  redactor.Config
-		policyEngine *policy.Engine
-		cleanups     []func()
+		responseGuard = policy.ResponseGuardConfig{
+			Mode: policy.ResponseInjectionBlock,
+		}
+		taintGuardCfg policy.TaintGuardConfig
+		argGuardCfg   policy.ArgumentGuardConfig
+		redactorCfg   redactor.Config
+		policyEngine  *policy.Engine
+		cleanups      []func()
 	)
 
 	runCleanups := func() {
@@ -125,6 +130,9 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 		loadedCfg = cfg
 		policyEngine = engine
 		toolGuard = cfg.ToolGuard
+		responseGuard = cfg.ResponseGuard
+		taintGuardCfg = cfg.TaintGuard
+		argGuardCfg = cfg.ArgumentGuard
 		if cfg.SessionLimits.ApprovalTimeoutSeconds > 0 {
 			approvalTimeout = time.Duration(cfg.SessionLimits.ApprovalTimeoutSeconds) * time.Second
 		}
@@ -192,6 +200,59 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 	}
 	metrics := telemetry.NewMetrics(pendingFn)
 
+	taintTracker := inspector.NewTaintTracker(taintGuardCfg)
+	argGuard := inspector.NewArgumentSchemaGuard(argGuardCfg)
+
+	activeSessionID := strings.TrimSpace(opts.sessionID)
+	var policyMW *policy.Middleware
+	if policyEngine != nil {
+		var approvalFn policy.ApprovalFunc
+		if broker != nil {
+			approvalFn = approval.NewPolicyApprovalFunc(broker)
+		}
+
+		pmw, err := policy.NewMiddleware(policyEngine, nil, policy.MiddlewareOptions{
+			SessionID:    activeSessionID,
+			Role:         strings.TrimSpace(opts.role),
+			ServerName:   opts.serverName,
+			Logger:       logger,
+			SQLGuard:     inspector.NewSQLGuardFunc(inspector.NewSQLInspector()),
+			PathGuard:    inspector.NewPathGuardFunc(inspector.NewPathInspector()),
+			URLGuard:     inspector.NewURLGuardFunc(inspector.NewURLInspector(nil)),
+			TaintCheck:   inspector.NewTaintCheckFunc(taintTracker),
+			ApprovalFunc: approvalFn,
+			OnDecision: func(ev policy.DecisionEvent) {
+				hub.RecordTraffic(approval.TrafficEvent{
+					SessionID: ev.SessionID,
+					Server:    ev.Server,
+					Method:    protocol.MethodToolsCall,
+					ToolName:  ev.ToolName,
+					Status:    ev.Status,
+					RuleID:    ev.RuleID,
+					Reason:    ev.Reason,
+					LatencyMS: float64(ev.Latency.Microseconds()) / 1000.0,
+					Metadata:  ev.Metadata,
+				})
+			},
+		})
+		if err != nil {
+			runCleanups()
+			logger.Error("failed to initialize policy middleware", "error", err)
+			return nil, 1
+		}
+		policyMW = pmw
+		activeSessionID = pmw.SessionID()
+
+		logger.Info("policy engine loaded",
+			"config", opts.configPath,
+			"rules", len(loadedCfg.Rules),
+			"default_action", string(loadedCfg.DefaultAction),
+			"role", strings.TrimSpace(opts.role),
+			"server", opts.serverName,
+			"session_id", activeSessionID,
+		)
+	}
+
 	if toolGuard.IsEnabled() {
 		scanner, err := inspector.NewPoisoningScanner(inspector.PoisoningScannerConfig{
 			Mode:                 toolGuard.PoisoningMode,
@@ -214,8 +275,12 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 		}
 		activePinner = pinner
 		inspectorMW, err := inspector.NewMiddleware(scanner, pinner, inspector.MiddlewareOptions{
-			ServerName: opts.serverName,
-			Logger:     logger,
+			ServerName:       opts.serverName,
+			DefaultSessionID: activeSessionID,
+			ArgumentGuard:    argGuard,
+			ResponseGuard:    responseGuard,
+			TaintTracker:     taintTracker,
+			Logger:           logger,
 			OnSecurityEvent: func(ev inspector.SecurityEvent) {
 				hub.RecordTraffic(approval.TrafficEvent{
 					Server:   ev.Server,
@@ -242,50 +307,8 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 		middlewares = append(middlewares, inspectorMW)
 	}
 
-	activeSessionID := strings.TrimSpace(opts.sessionID)
-	if policyEngine != nil {
-		var approvalFn policy.ApprovalFunc
-		if broker != nil {
-			approvalFn = approval.NewPolicyApprovalFunc(broker)
-		}
-
-		pmw, err := policy.NewMiddleware(policyEngine, nil, policy.MiddlewareOptions{
-			SessionID:    activeSessionID,
-			Role:         strings.TrimSpace(opts.role),
-			ServerName:   opts.serverName,
-			Logger:       logger,
-			SQLGuard:     inspector.NewSQLGuardFunc(inspector.NewSQLInspector()),
-			ApprovalFunc: approvalFn,
-			OnDecision: func(ev policy.DecisionEvent) {
-				hub.RecordTraffic(approval.TrafficEvent{
-					SessionID: ev.SessionID,
-					Server:    ev.Server,
-					Method:    protocol.MethodToolsCall,
-					ToolName:  ev.ToolName,
-					Status:    ev.Status,
-					RuleID:    ev.RuleID,
-					Reason:    ev.Reason,
-					LatencyMS: float64(ev.Latency.Microseconds()) / 1000.0,
-					Metadata:  ev.Metadata,
-				})
-			},
-		})
-		if err != nil {
-			runCleanups()
-			logger.Error("failed to initialize policy middleware", "error", err)
-			return nil, 1
-		}
-		activeSessionID = pmw.SessionID()
-		middlewares = append(middlewares, pmw)
-
-		logger.Info("policy engine loaded",
-			"config", opts.configPath,
-			"rules", len(loadedCfg.Rules),
-			"default_action", string(loadedCfg.DefaultAction),
-			"role", strings.TrimSpace(opts.role),
-			"server", opts.serverName,
-			"session_id", activeSessionID,
-		)
+	if policyMW != nil {
+		middlewares = append(middlewares, policyMW)
 	}
 
 	if redactorCfg.IsEnabled() {
@@ -297,8 +320,16 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 		}
 		redMW, err := redactor.NewMiddleware(red, redactor.MiddlewareOptions{
 			Logger: logger,
-			OnRedaction: func(toolName string, summary redactor.RedactionSummary) {
+			OnRedactionWithContext: func(rCtx context.Context, toolName string, summary redactor.RedactionSummary) {
+				sid := activeSessionID
+				if ident, ok := transport.RequestIdentityFromContext(rCtx); ok && ident.SessionID != "" {
+					sid = ident.SessionID
+				}
+				if taintTracker.Enabled() && taintTracker.Config().ShouldTaintOnRedaction() {
+					taintTracker.MarkTainted(sid, toolName, "response_secret_redacted")
+				}
 				hub.RecordTraffic(approval.TrafficEvent{
+					SessionID:           sid,
 					Server:              opts.serverName,
 					Method:              protocol.MethodToolsCall,
 					ToolName:            toolName,

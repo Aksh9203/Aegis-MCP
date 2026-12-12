@@ -87,7 +87,39 @@ func NewEngine(cfg *PolicyConfig) (*Engine, error) {
 			if len(r.SQLGuard.BlockedTables) > 0 {
 				sg.BlockedTables = append([]string(nil), r.SQLGuard.BlockedTables...)
 			}
+			if len(r.SQLGuard.BlockedFunctions) > 0 {
+				sg.BlockedFunctions = append([]string(nil), r.SQLGuard.BlockedFunctions...)
+			}
 			ruleCopy.SQLGuard = &sg
+		}
+		if r.PathGuard != nil {
+			pg := *r.PathGuard
+			if len(r.PathGuard.AllowedRoots) > 0 {
+				pg.AllowedRoots = append([]string(nil), r.PathGuard.AllowedRoots...)
+			}
+			if len(r.PathGuard.BlockedGlobs) > 0 {
+				pg.BlockedGlobs = append([]string(nil), r.PathGuard.BlockedGlobs...)
+			}
+			if len(r.PathGuard.ArgKeys) > 0 {
+				pg.ArgKeys = append([]string(nil), r.PathGuard.ArgKeys...)
+			}
+			ruleCopy.PathGuard = &pg
+		}
+		if r.URLGuard != nil {
+			ug := *r.URLGuard
+			if len(r.URLGuard.AllowedSchemes) > 0 {
+				ug.AllowedSchemes = append([]string(nil), r.URLGuard.AllowedSchemes...)
+			}
+			if len(r.URLGuard.AllowedDomains) > 0 {
+				ug.AllowedDomains = append([]string(nil), r.URLGuard.AllowedDomains...)
+			}
+			if len(r.URLGuard.BlockedDomains) > 0 {
+				ug.BlockedDomains = append([]string(nil), r.URLGuard.BlockedDomains...)
+			}
+			if len(r.URLGuard.ArgKeys) > 0 {
+				ug.ArgKeys = append([]string(nil), r.URLGuard.ArgKeys...)
+			}
+			ruleCopy.URLGuard = &ug
 		}
 		compiled = append(compiled, compiledRule{
 			rule: ruleCopy,

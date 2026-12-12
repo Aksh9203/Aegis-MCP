@@ -17,6 +17,16 @@ import (
 // Injected by callers (e.g. inspector.NewSQLGuardFunc) to avoid circular imports.
 type SQLGuardFunc func(args map[string]any, cfg SQLGuardConfig) (allowed bool, violations []string, err error)
 
+// PathGuardFunc evaluates a tool call's filesystem arguments against a rule's PathGuardConfig.
+type PathGuardFunc func(args map[string]any, cfg PathGuardConfig) (allowed bool, violations []string, err error)
+
+// URLGuardFunc evaluates a tool call's outbound URL arguments against a rule's URLGuardConfig.
+type URLGuardFunc func(ctx context.Context, args map[string]any, cfg URLGuardConfig) (allowed bool, violations []string, err error)
+
+// TaintCheckFunc checks whether an outbound sink tool call in a tainted session
+// must be denied or escalated to require_approval.
+type TaintCheckFunc func(sessionID, toolName string) (action Action, tainted bool, reason string)
+
 // ApprovalRequest carries the context needed by a Human-in-the-Loop approval gate.
 type ApprovalRequest struct {
 	SessionID string
@@ -62,6 +72,9 @@ type MiddlewareOptions struct {
 	ServerName   string
 	Logger       *slog.Logger
 	SQLGuard     SQLGuardFunc
+	PathGuard    PathGuardFunc
+	URLGuard     URLGuardFunc
+	TaintCheck   TaintCheckFunc
 	ApprovalFunc ApprovalFunc
 	OnDecision   func(DecisionEvent)
 }
@@ -72,6 +85,9 @@ type Middleware struct {
 	engine       *Engine
 	limiter      *Limiter
 	sqlGuard     SQLGuardFunc
+	pathGuard    PathGuardFunc
+	urlGuard     URLGuardFunc
+	taintCheck   TaintCheckFunc
 	approvalFunc ApprovalFunc
 	onDecision   func(DecisionEvent)
 	sessionID    string
@@ -97,6 +113,9 @@ func NewMiddleware(engine *Engine, limiter *Limiter, opts MiddlewareOptions) (*M
 		engine:       engine,
 		limiter:      limiter,
 		sqlGuard:     opts.SQLGuard,
+		pathGuard:    opts.PathGuard,
+		urlGuard:     opts.URLGuard,
+		taintCheck:   opts.TaintCheck,
 		approvalFunc: opts.ApprovalFunc,
 		onDecision:   opts.OnDecision,
 		sessionID:    sessionID,
@@ -178,10 +197,20 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 		},
 	})
 
+	// 2b. Stateful cross-tool taint guard: if the session is tainted and this
+	// tool is an outbound sink, override ALLOW -> DENY or REQUIRE_APPROVAL.
+	if res.Action == ActionAllow && m.taintCheck != nil {
+		if taintAction, tainted, taintReason := m.taintCheck(sessionID, params.Name); tainted {
+			res.Action = taintAction
+			res.RuleID = "taint-guard"
+			res.Reason = taintReason
+		}
+	}
+
 	switch res.Action {
 	case ActionAllow:
-		// 3. Enforce deep SQL AST guardrails if enabled on the matched rule.
-		if denyResp := m.enforceSQLGuard(msg.ID, params.Name, args, res); denyResp != nil {
+		// 3. Enforce deep content guardrails (SQL AST, Path-Traversal Jail, SSRF URL Guard).
+		if denyResp := m.enforceDeepGuards(ctx, msg.ID, params.Name, args, res); denyResp != nil {
 			m.emitDecision(params.Name, "DENY", res.RuleID, denyResp.Error.Message, time.Since(start), nil)
 			return transport.DecisionDeny, denyResp, nil
 		}
@@ -197,8 +226,8 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 		return transport.DecisionAllow, msg, nil
 
 	case ActionRequireApproval:
-		// Still enforce SQL guardrails before approval so forbidden SQL is hard-denied immediately.
-		if denyResp := m.enforceSQLGuard(msg.ID, params.Name, args, res); denyResp != nil {
+		// Still enforce deep guardrails before approval so forbidden SQL/paths/SSRF are hard-denied immediately.
+		if denyResp := m.enforceDeepGuards(ctx, msg.ID, params.Name, args, res); denyResp != nil {
 			m.emitDecision(params.Name, "DENY", res.RuleID, denyResp.Error.Message, time.Since(start), nil)
 			return transport.DecisionDeny, denyResp, nil
 		}
@@ -303,6 +332,85 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 // OnServerMessage passes upstream messages through unchanged in Phase 2.
 func (m *Middleware) OnServerMessage(_ context.Context, _ *protocol.Message, msg *protocol.Message) (*protocol.Message, error) {
 	return msg, nil
+}
+
+func (m *Middleware) enforceDeepGuards(ctx context.Context, id []byte, toolName string, args map[string]any, res EvalResult) *protocol.Message {
+	if resp := m.enforceSQLGuard(id, toolName, args, res); resp != nil {
+		return resp
+	}
+	if resp := m.enforcePathGuard(id, toolName, args, res); resp != nil {
+		return resp
+	}
+	if resp := m.enforceURLGuard(ctx, id, toolName, args, res); resp != nil {
+		return resp
+	}
+	return nil
+}
+
+func (m *Middleware) enforcePathGuard(id []byte, toolName string, args map[string]any, res EvalResult) *protocol.Message {
+	if res.MatchedRule == nil || res.MatchedRule.PathGuard == nil || !res.MatchedRule.PathGuard.Enabled {
+		return nil
+	}
+	if m.pathGuard == nil {
+		reason := fmt.Sprintf("path_guard enabled on rule %q but no path inspector configured (fail-closed)", res.RuleID)
+		m.logDecision("path_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id": res.RuleID,
+			"tool":    toolName,
+		})
+	}
+	allowed, violations, err := m.pathGuard(args, *res.MatchedRule.PathGuard)
+	if err != nil {
+		reason := fmt.Sprintf("path_guard evaluation error (fail-closed): %v", err)
+		m.logDecision("path_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id": res.RuleID,
+			"tool":    toolName,
+		})
+	}
+	if !allowed {
+		reason := fmt.Sprintf("path traversal guardrail denied access on rule %q: %s", res.RuleID, strings.Join(violations, "; "))
+		m.logDecision("path_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id":         res.RuleID,
+			"tool":            toolName,
+			"path_violations": violations,
+		})
+	}
+	return nil
+}
+
+func (m *Middleware) enforceURLGuard(ctx context.Context, id []byte, toolName string, args map[string]any, res EvalResult) *protocol.Message {
+	if res.MatchedRule == nil || res.MatchedRule.URLGuard == nil || !res.MatchedRule.URLGuard.Enabled {
+		return nil
+	}
+	if m.urlGuard == nil {
+		reason := fmt.Sprintf("url_guard enabled on rule %q but no URL/SSRF inspector configured (fail-closed)", res.RuleID)
+		m.logDecision("url_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id": res.RuleID,
+			"tool":    toolName,
+		})
+	}
+	allowed, violations, err := m.urlGuard(ctx, args, *res.MatchedRule.URLGuard)
+	if err != nil {
+		reason := fmt.Sprintf("url_guard evaluation error (fail-closed): %v", err)
+		m.logDecision("url_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id": res.RuleID,
+			"tool":    toolName,
+		})
+	}
+	if !allowed {
+		reason := fmt.Sprintf("SSRF/URL guardrail denied request on rule %q: %s", res.RuleID, strings.Join(violations, "; "))
+		m.logDecision("url_guard_denied", toolName, res.RuleID, reason)
+		return protocol.NewPolicyDeniedError(id, reason, map[string]any{
+			"rule_id":        res.RuleID,
+			"tool":           toolName,
+			"url_violations": violations,
+		})
+	}
+	return nil
 }
 
 func (m *Middleware) enforceSQLGuard(id []byte, toolName string, args map[string]any, res EvalResult) *protocol.Message {
