@@ -18,11 +18,46 @@ import (
 // DefaultSQLArgKeys are inspected in order when extracting SQL queries from tool arguments.
 var DefaultSQLArgKeys = []string{"sql", "query", "statement"}
 
+// DefaultBlockedSQLFunctions lists high-risk database functions (file I/O, OS
+// command execution, SSRF/dblink, and sleep/DoS) that are ALWAYS blocked when
+// sql_guard is enabled, even inside bounded read-only SELECT queries.
+var DefaultBlockedSQLFunctions = []string{
+	// PostgreSQL file I/O, large-object, SSRF, config & DoS functions
+	"pg_read_file",
+	"pg_read_binary_file",
+	"pg_ls_dir",
+	"pg_stat_file",
+	"lo_import",
+	"lo_export",
+	"lo_get",
+	"lo_put",
+	"dblink",
+	"dblink_exec",
+	"dblink_connect",
+	"dblink_connect_u",
+	"pg_execute_server_program",
+	"pg_sleep",
+	"pg_terminate_backend",
+	"pg_cancel_backend",
+	"query_to_xml",
+	"set_config",
+	// MySQL / MariaDB file I/O, OS exec & DoS functions
+	"load_file",
+	"sleep",
+	"benchmark",
+	"sys_exec",
+	"sys_eval",
+	// MSSQL / SQLite dangerous extensions
+	"xp_cmdshell",
+	"load_extension",
+}
+
 // SQLReport contains the structured AST analysis result from SQLInspector.Inspect.
 type SQLReport struct {
 	Allowed       bool     `json:"allowed"`
 	StatementType string   `json:"statement_type"`
 	Tables        []string `json:"tables,omitempty"`
+	Functions     []string `json:"functions,omitempty"`
 	HasWhere      bool     `json:"has_where"`
 	HasLimit      bool     `json:"has_limit"`
 	LimitValue    int      `json:"limit_value,omitempty"`
@@ -124,6 +159,22 @@ func (v *VitessSQLInspector) Inspect(rawSQL string, cfg policy.SQLGuardConfig) (
 			if matchedPattern, blocked := matchBlockedTable(tbl, cfg.BlockedTables); blocked {
 				report.Violations = append(report.Violations,
 					fmt.Sprintf("access to blocked table %q (matched %q) is forbidden", tbl, matchedPattern))
+			}
+		}
+	}
+
+	// 3b. Collect all SQL function calls across the entire AST (SELECT, WHERE, subqueries, JOIN)
+	// and block dangerous built-in or user-configured functions (e.g. pg_read_file, load_file, pg_sleep).
+	funcs := collectFunctions(stmt)
+	report.Functions = funcs
+	if len(funcs) > 0 {
+		blockedFns := make([]string, 0, len(DefaultBlockedSQLFunctions)+len(cfg.BlockedFunctions))
+		blockedFns = append(blockedFns, DefaultBlockedSQLFunctions...)
+		blockedFns = append(blockedFns, cfg.BlockedFunctions...)
+		for _, fn := range funcs {
+			if matchedPattern, blocked := matchBlockedTable(fn, blockedFns); blocked {
+				report.Violations = append(report.Violations,
+					fmt.Sprintf("dangerous SQL function %q (matched %q) is forbidden", fn, matchedPattern))
 			}
 		}
 	}
@@ -357,6 +408,33 @@ func collectTables(stmt sqlparser.Statement) []string {
 	}, stmt)
 
 	return tables
+}
+
+func collectFunctions(stmt sqlparser.Statement) []string {
+	seen := make(map[string]struct{})
+	var funcs []string
+
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		fn, ok := node.(*sqlparser.FuncExpr)
+		if !ok {
+			return true, nil
+		}
+		name := strings.TrimSpace(fn.Name.Lowered())
+		if name == "" {
+			return true, nil
+		}
+		full := name
+		if qual := strings.ToLower(strings.TrimSpace(fn.Qualifier.String())); qual != "" {
+			full = qual + "." + name
+		}
+		if _, exists := seen[full]; !exists {
+			seen[full] = struct{}{}
+			funcs = append(funcs, full)
+		}
+		return true, nil
+	}, stmt)
+
+	return funcs
 }
 
 func matchBlockedTable(table string, blocked []string) (string, bool) {

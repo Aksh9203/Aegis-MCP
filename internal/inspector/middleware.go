@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/Aksh9203/aegis-mcp/internal/policy"
@@ -12,22 +13,35 @@ import (
 	"github.com/Aksh9203/aegis-mcp/internal/transport"
 )
 
-// MiddlewareOptions configures the tool-poisoning and rug-pull inspector middleware.
+// MiddlewareOptions configures the tool-poisoning, rug-pull, argument-schema,
+// response indirect prompt-injection, and session taint inspector middleware.
 type MiddlewareOptions struct {
-	ServerName      string
-	Logger          *slog.Logger
-	OnSecurityEvent func(SecurityEvent)
+	ServerName       string
+	DefaultSessionID string
+	ArgumentGuard    *ArgumentSchemaGuard
+	ResponseGuard    policy.ResponseGuardConfig
+	TaintTracker     *TaintTracker
+	Logger           *slog.Logger
+	OnSecurityEvent  func(SecurityEvent)
 }
 
-// Middleware intercepts tools/list responses to scan for tool poisoning and
-// verify SHA-256 manifest pins, and intercepts tools/call requests to block
-// poisoned, rug-pulled, or unpinned tools with JSON-RPC -32005 (ErrToolPoisoning).
+// Middleware intercepts:
+//   - tools/list responses: scans for tool poisoning, verifies SHA-256 manifest
+//     pins, strips compromised tools, and registers clean InputSchemas.
+//   - tools/call requests: blocks poisoned/rug-pulled/unpinned tools (-32005)
+//     and validates arguments against registered InputSchemas (-32003).
+//   - tools/call responses: scans for indirect prompt injection (block /
+//     sanitize / taint) and updates per-session taint state.
 type Middleware struct {
-	scanner    *PoisoningScanner
-	pinner     *Pinner
-	serverName string
-	logger     *slog.Logger
-	onEvent    func(SecurityEvent)
+	scanner          *PoisoningScanner
+	pinner           *Pinner
+	argGuard         *ArgumentSchemaGuard
+	responseGuard    policy.ResponseGuardConfig
+	taintTracker     *TaintTracker
+	serverName       string
+	defaultSessionID string
+	logger           *slog.Logger
+	onEvent          func(SecurityEvent)
 
 	mu           sync.RWMutex
 	blockedTools map[string]blockedEntry
@@ -38,8 +52,7 @@ type blockedEntry struct {
 	reason    string
 }
 
-// NewMiddleware builds a ToolGuard transport.Middleware.
-// At least one of scanner or pinner should be non-nil; nil components default safely.
+// NewMiddleware builds a ToolGuard + ResponseGuard transport.Middleware.
 func NewMiddleware(scanner *PoisoningScanner, pinner *Pinner, opts MiddlewareOptions) (*Middleware, error) {
 	if scanner == nil {
 		var err error
@@ -58,18 +71,26 @@ func NewMiddleware(scanner *PoisoningScanner, pinner *Pinner, opts MiddlewareOpt
 			return nil, err
 		}
 	}
+	respGuard := opts.ResponseGuard
+	if respGuard.Mode == "" {
+		respGuard.Mode = policy.ResponseInjectionBlock
+	}
 	return &Middleware{
-		scanner:      scanner,
-		pinner:       pinner,
-		serverName:   normalizeServerName(opts.ServerName),
-		logger:       opts.Logger,
-		onEvent:      opts.OnSecurityEvent,
-		blockedTools: make(map[string]blockedEntry),
+		scanner:          scanner,
+		pinner:           pinner,
+		argGuard:         opts.ArgumentGuard,
+		responseGuard:    respGuard,
+		taintTracker:     opts.TaintTracker,
+		serverName:       normalizeServerName(opts.ServerName),
+		defaultSessionID: strings.TrimSpace(opts.DefaultSessionID),
+		logger:           opts.Logger,
+		onEvent:          opts.OnSecurityEvent,
+		blockedTools:     make(map[string]blockedEntry),
 	}, nil
 }
 
-// OnClientMessage blocks tools/call invocations targeting any tool previously
-// flagged as poisoned, rug-pulled, or unpinned in strict mode with -32005.
+// OnClientMessage blocks tools/call invocations targeting poisoned, rug-pulled,
+// or unpinned tools (-32005) and enforces strict InputSchema argument checks (-32003).
 func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (transport.Decision, *protocol.Message, error) {
 	if msg == nil {
 		return transport.DecisionDeny, nil, fmt.Errorf("inspector: nil client message")
@@ -113,23 +134,49 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 		}), nil
 	}
 
+	if m.argGuard != nil && m.argGuard.Enabled() {
+		if violations := m.argGuard.Validate(params.Name, params.Arguments); len(violations) > 0 {
+			reason := fmt.Sprintf("argument schema guardrail blocked %q: %s", params.Name, strings.Join(violations, "; "))
+			m.emit(SecurityEvent{
+				Type:     "argument_schema_violation",
+				Severity: "high",
+				Server:   m.serverName,
+				ToolName: params.Name,
+				Action:   "block",
+				Reason:   reason,
+			})
+			return transport.DecisionDeny, protocol.NewPolicyDeniedError(msg.ID, reason, map[string]any{
+				"rule_id":           "argument-schema-guard",
+				"tool":              params.Name,
+				"schema_violations": violations,
+			}), nil
+		}
+	}
+
 	return transport.DecisionAllow, msg, nil
 }
 
-// OnServerMessage intercepts tools/list responses, runs the Tool Manifest Scanner
-// and SHA-256 Pinner on every tool definition, strips blocked tools, and returns
-// a sanitized/filtered tools/list response to the MCP client.
-func (m *Middleware) OnServerMessage(_ context.Context, origReq *protocol.Message, msg *protocol.Message) (*protocol.Message, error) {
-	if msg == nil {
-		return nil, nil
-	}
-	if origReq == nil || origReq.Method != protocol.MethodToolsList || !msg.IsResponse() || msg.Error != nil {
+// OnServerMessage inspects tools/list responses (poisoning + SHA-256 pinning +
+// schema registration) and tools/call responses (indirect prompt-injection scan
+// + session taint tracking).
+func (m *Middleware) OnServerMessage(ctx context.Context, origReq *protocol.Message, msg *protocol.Message) (*protocol.Message, error) {
+	if msg == nil || origReq == nil || !msg.IsResponse() || msg.Error != nil {
 		return msg, nil
 	}
 
+	switch origReq.Method {
+	case protocol.MethodToolsList:
+		return m.inspectToolsListResponse(msg)
+	case protocol.MethodToolsCall:
+		return m.inspectToolCallResponse(ctx, origReq, msg)
+	default:
+		return msg, nil
+	}
+}
+
+func (m *Middleware) inspectToolsListResponse(msg *protocol.Message) (*protocol.Message, error) {
 	listRes, err := msg.ParseToolsListResult()
 	if err != nil {
-		// Fail closed: never pass an unparseable tools/list response to the LLM.
 		return protocol.NewToolPoisoningError(msg.ID, fmt.Sprintf("failed to inspect tools/list response (fail-closed): %v", err), nil), err
 	}
 
@@ -211,7 +258,11 @@ func (m *Middleware) OnServerMessage(_ context.Context, origReq *protocol.Messag
 			continue
 		}
 
-		// If the tool was previously blocked only as unpinned and is now pinned, keep rug-pull/poison blocks sticky!
+		// 3. Register verified InputSchema for strict argument validation.
+		if m.argGuard != nil {
+			_ = m.argGuard.RegisterTool(tool)
+		}
+
 		filtered = append(filtered, tool)
 	}
 
@@ -225,6 +276,110 @@ func (m *Middleware) OnServerMessage(_ context.Context, origReq *protocol.Messag
 	}
 	out.Result = rawResult
 	return out, nil
+}
+
+func (m *Middleware) inspectToolCallResponse(ctx context.Context, origReq, msg *protocol.Message) (*protocol.Message, error) {
+	toolName := ""
+	if params, err := origReq.ParseToolCallParams(); err == nil {
+		toolName = params.Name
+	}
+
+	sessionID := m.resolveSessionID(ctx)
+
+	// 1. Mark session tainted if this tool is a configured sensitive source tool.
+	if m.taintTracker != nil && m.taintTracker.Enabled() && toolName != "" && m.taintTracker.MatchesSource(toolName) {
+		m.taintTracker.MarkTainted(sessionID, toolName, "sensitive_source_read")
+	}
+
+	// 2. Scan response payload for indirect prompt injections if enabled.
+	if !m.responseGuard.IsEnabled() || len(msg.Result) == 0 {
+		return msg, nil
+	}
+
+	findings, err := m.scanner.InspectJSONResponse(msg.Result)
+	if err != nil {
+		return protocol.NewToolPoisoningError(msg.ID, fmt.Sprintf("failed to scan tool response for indirect prompt injection (fail-closed): %v", err), nil), err
+	}
+	if len(findings) == 0 {
+		return msg, nil
+	}
+
+	// Mark session tainted on indirect prompt injection when configured.
+	if m.taintTracker != nil && m.taintTracker.Enabled() && m.taintTracker.Config().ShouldTaintOnInjection() {
+		m.taintTracker.MarkTainted(sessionID, toolName, "indirect_prompt_injection_detected")
+	}
+
+	switch m.responseGuard.Mode {
+	case policy.ResponseInjectionSanitize:
+		sanitized, sanErr := m.scanner.SanitizeJSONResponse(msg.Result)
+		if sanErr != nil {
+			reason := fmt.Sprintf("tool %q response blocked (indirect prompt injection sanitization failed): %v", toolName, sanErr)
+			m.emit(SecurityEvent{
+				Type:     "response_prompt_injection",
+				Severity: "critical",
+				Server:   m.serverName,
+				ToolName: toolName,
+				Action:   "block",
+				Reason:   reason,
+				Findings: findings,
+			})
+			return protocol.NewToolPoisoningError(msg.ID, reason, map[string]any{
+				"tool":       toolName,
+				"event_type": "response_prompt_injection",
+			}), sanErr
+		}
+		m.emit(SecurityEvent{
+			Type:     "response_prompt_injection",
+			Severity: "warning",
+			Server:   m.serverName,
+			ToolName: toolName,
+			Action:   "sanitize",
+			Reason:   fmt.Sprintf("sanitized %d indirect prompt-injection finding(s) from %q response", len(findings), toolName),
+			Findings: findings,
+		})
+		out := msg.Clone()
+		out.Result = sanitized
+		return out, nil
+
+	case policy.ResponseInjectionTaint:
+		m.emit(SecurityEvent{
+			Type:     "response_prompt_injection",
+			Severity: "warning",
+			Server:   m.serverName,
+			ToolName: toolName,
+			Action:   "taint",
+			Reason:   fmt.Sprintf("detected %d indirect prompt-injection finding(s) in %q response; session tainted", len(findings), toolName),
+			Findings: findings,
+		})
+		return msg, nil
+
+	default: // ResponseInjectionBlock (fail-closed default)
+		reason := fmt.Sprintf("blocked indirect prompt injection in %q response (%d finding(s), first: %s)", toolName, len(findings), findings[0].Rule)
+		m.emit(SecurityEvent{
+			Type:     "response_prompt_injection",
+			Severity: "critical",
+			Server:   m.serverName,
+			ToolName: toolName,
+			Action:   "block",
+			Reason:   reason,
+			Findings: findings,
+		})
+		return protocol.NewToolPoisoningError(msg.ID, reason, map[string]any{
+			"tool":       toolName,
+			"event_type": "response_prompt_injection",
+			"findings":   len(findings),
+		}), fmt.Errorf("%s", reason)
+	}
+}
+
+func (m *Middleware) resolveSessionID(ctx context.Context) string {
+	if ident, ok := transport.RequestIdentityFromContext(ctx); ok && ident.SessionID != "" {
+		return ident.SessionID
+	}
+	if m.defaultSessionID != "" {
+		return m.defaultSessionID
+	}
+	return "default"
 }
 
 func (m *Middleware) markBlocked(toolName, eventType, reason string) {
