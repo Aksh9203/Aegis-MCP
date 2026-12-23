@@ -14,11 +14,57 @@ import (
 	"github.com/Aksh9203/aegis-mcp/internal/protocol"
 )
 
+type schemaTypeList []string
+
+func (s *schemaTypeList) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = nil
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(trimmed, &single); err == nil {
+		*s = schemaTypeList{single}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(trimmed, &many); err == nil {
+		*s = schemaTypeList(many)
+		return nil
+	}
+	return fmt.Errorf("schema type must be string or []string")
+}
+
+type additionalPropsRule struct {
+	allow  *bool
+	schema *parsedJSONSchema
+}
+
+func (a *additionalPropsRule) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err == nil {
+		a.allow = &b
+		return nil
+	}
+	var sub parsedJSONSchema
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&sub); err != nil {
+		return fmt.Errorf("additionalProperties must be bool or schema object: %w", err)
+	}
+	a.schema = &sub
+	return nil
+}
+
 type parsedJSONSchema struct {
-	Type                 string                       `json:"type"`
+	Type                 schemaTypeList               `json:"type"`
 	Properties           map[string]*parsedJSONSchema `json:"properties"`
 	Required             []string                     `json:"required"`
-	AdditionalProperties *bool                        `json:"additionalProperties"`
+	AdditionalProperties *additionalPropsRule         `json:"additionalProperties"`
 	Items                *parsedJSONSchema            `json:"items"`
 	Enum                 []any                        `json:"enum"`
 	MinLength            *int                         `json:"minLength"`
@@ -63,6 +109,9 @@ func (g *ArgumentSchemaGuard) RegisterTool(tool protocol.ToolDefinition) error {
 	}
 	trimmed := bytes.TrimSpace(tool.InputSchema)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		g.mu.Lock()
+		g.schemas[tool.Name] = &parsedJSONSchema{Type: schemaTypeList{"object"}}
+		g.mu.Unlock()
 		return nil
 	}
 	var schema parsedJSONSchema
@@ -108,9 +157,11 @@ func (g *ArgumentSchemaGuard) Validate(toolName string, rawArgs json.RawMessage)
 	schema, hasSchema := g.schemas[toolName]
 	g.mu.RUnlock()
 
-	if hasSchema && schema != nil {
-		g.validateValue("arguments", argsMap, schema, &violations)
+	if !hasSchema || schema == nil {
+		violations = append(violations, fmt.Sprintf("tool %q has no registered inputSchema (fail-closed: tools/list registration required)", toolName))
+		return violations
 	}
+	g.validateValue("arguments", argsMap, schema, &violations)
 	return violations
 }
 
@@ -136,9 +187,16 @@ func (g *ArgumentSchemaGuard) validateValue(path string, val any, schema *parsed
 		return
 	}
 
-	if schema.Type != "" {
-		if !matchesJSONType(val, schema.Type) {
-			*violations = append(*violations, fmt.Sprintf("%s: expected type %q, got %T", path, schema.Type, val))
+	if len(schema.Type) > 0 {
+		matched := false
+		for _, want := range schema.Type {
+			if matchesJSONType(val, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			*violations = append(*violations, fmt.Sprintf("%s: expected type %v, got %T", path, []string(schema.Type), val))
 			return
 		}
 	}
@@ -170,19 +228,36 @@ func (g *ArgumentSchemaGuard) validateValue(path string, val any, schema *parsed
 	case map[string]any:
 		for _, req := range schema.Required {
 			v, exists := typed[req]
-			if !exists || v == nil {
+			if !exists {
 				*violations = append(*violations, fmt.Sprintf("%s.%s: missing required argument", path, req))
+				continue
+			}
+			if v == nil {
+				prop := schema.Properties[req]
+				if prop == nil || !prop.allowsNull() {
+					*violations = append(*violations, fmt.Sprintf("%s.%s: missing required argument", path, req))
+				}
 			}
 		}
 
 		rejectUnknown := g.cfg.ShouldRejectUnknownProperties()
+		var addlSchema *parsedJSONSchema
 		if schema.AdditionalProperties != nil {
-			rejectUnknown = !*schema.AdditionalProperties
+			if schema.AdditionalProperties.allow != nil {
+				rejectUnknown = !*schema.AdditionalProperties.allow
+			} else if schema.AdditionalProperties.schema != nil {
+				rejectUnknown = false
+				addlSchema = schema.AdditionalProperties.schema
+			}
 		}
 
 		for k, child := range typed {
 			propSchema, declared := schema.Properties[k]
 			if !declared {
+				if addlSchema != nil {
+					g.validateValue(path+"."+k, child, addlSchema, violations)
+					continue
+				}
 				if rejectUnknown {
 					*violations = append(*violations, fmt.Sprintf("%s.%s: unexpected undeclared argument (parameter smuggling blocked)", path, k))
 				}
@@ -198,6 +273,18 @@ func (g *ArgumentSchemaGuard) validateValue(path string, val any, schema *parsed
 			}
 		}
 	}
+}
+
+func (s *parsedJSONSchema) allowsNull() bool {
+	if s == nil {
+		return false
+	}
+	for _, t := range s.Type {
+		if strings.EqualFold(strings.TrimSpace(t), "null") {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesJSONType(val any, want string) bool {

@@ -207,23 +207,43 @@ func (u *URLInspector) Inspect(ctx context.Context, rawURL string, cfg policy.UR
 }
 
 // NewURLGuardFunc adapts URLInspector into policy.URLGuardFunc.
+// Inspects every present key from cfg.ArgKeys (or DefaultURLArgKeys) and fails
+// closed if no key is present or any present key is non-string/empty/invalid.
 func NewURLGuardFunc(insp *URLInspector) policy.URLGuardFunc {
 	if insp == nil {
 		insp = NewURLInspector(nil)
 	}
 	return func(ctx context.Context, args map[string]any, cfg policy.URLGuardConfig) (bool, []string, error) {
-		rawURL, _, ok := ExtractURL(args, cfg.ArgKeys)
-		if !ok {
-			keys := cfg.ArgKeys
-			if len(keys) == 0 {
-				keys = DefaultURLArgKeys
+		keys := cfg.ArgKeys
+		if len(keys) == 0 {
+			keys = DefaultURLArgKeys
+		}
+		var (
+			found      int
+			violations []string
+		)
+		for _, k := range keys {
+			raw, exists := args[k]
+			if !exists {
+				continue
 			}
+			found++
+			s, isStr := raw.(string)
+			if !isStr || strings.TrimSpace(s) == "" {
+				violations = append(violations, fmt.Sprintf("url_guard key %q must be a non-empty string (fail-closed)", k))
+				continue
+			}
+			report := insp.Inspect(ctx, s, cfg)
+			if !report.Allowed {
+				violations = append(violations, report.Violations...)
+			}
+		}
+		if found == 0 {
 			return false, []string{
 				fmt.Sprintf("url_guard enabled but no non-empty URL argument found in keys %v (fail-closed)", keys),
 			}, nil
 		}
-		report := insp.Inspect(ctx, rawURL, cfg)
-		return report.Allowed, report.Violations, nil
+		return len(violations) == 0, violations, nil
 	}
 }
 

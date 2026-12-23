@@ -198,12 +198,15 @@ func (m *Middleware) OnClientMessage(ctx context.Context, msg *protocol.Message)
 	})
 
 	// 2b. Stateful cross-tool taint guard: if the session is tainted and this
-	// tool is an outbound sink, override ALLOW -> DENY or REQUIRE_APPROVAL.
-	if res.Action == ActionAllow && m.taintCheck != nil {
+	// tool is an outbound sink, escalate ALLOW -> DENY/REQUIRE_APPROVAL and
+	// escalate REQUIRE_APPROVAL -> DENY when on_tainted_sink is deny.
+	if (res.Action == ActionAllow || res.Action == ActionRequireApproval) && m.taintCheck != nil {
 		if taintAction, tainted, taintReason := m.taintCheck(sessionID, params.Name); tainted {
-			res.Action = taintAction
-			res.RuleID = "taint-guard"
-			res.Reason = taintReason
+			if res.Action == ActionAllow || taintAction == ActionDeny {
+				res.Action = taintAction
+				res.RuleID = "taint-guard"
+				res.Reason = taintReason
+			}
 		}
 	}
 

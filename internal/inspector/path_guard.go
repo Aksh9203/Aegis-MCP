@@ -1,6 +1,7 @@
 package inspector
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -130,20 +131,45 @@ func (p *PathInspector) Inspect(rawPath string, cfg policy.PathGuardConfig) Path
 			report.Violations = append(report.Violations, fmt.Sprintf("failed to canonicalize path (fail-closed): %v", err))
 		} else {
 			report.ResolvedPath = resolvedTarget
-			insideAnyRoot := false
+			var matchedRoot string
 			for _, root := range cfg.AllowedRoots {
 				resolvedRoot, rErr := resolveCanonicalPath(root)
 				if rErr != nil {
 					continue
 				}
 				if isWithinRoot(resolvedRoot, resolvedTarget) {
-					insideAnyRoot = true
+					matchedRoot = resolvedRoot
 					break
 				}
 			}
-			if !insideAnyRoot {
+			if matchedRoot == "" {
 				report.Violations = append(report.Violations,
 					fmt.Sprintf("resolved path %q escapes configured allowed_roots %v", resolvedTarget, cfg.AllowedRoots))
+			} else {
+				// Re-check AllowHidden and BlockedGlobs on the canonical resolved path
+				// so in-jail symlinks (e.g. public.txt -> .env or secrets/tls.key) cannot bypass them.
+				if !cfg.AllowHidden {
+					if rel, rErr := filepath.Rel(matchedRoot, resolvedTarget); rErr == nil {
+						relSlash := filepath.ToSlash(rel)
+						if relSlash != "." {
+							for _, seg := range strings.Split(relSlash, "/") {
+								if len(seg) > 1 && strings.HasPrefix(seg, ".") && seg != ".." {
+									report.Violations = append(report.Violations,
+										fmt.Sprintf("resolved path %q targets hidden dotfile/dotdir %q (allow_hidden=false)", resolvedTarget, seg))
+									break
+								}
+							}
+						}
+					}
+				}
+				resolvedSlash := path.Clean(filepath.ToSlash(resolvedTarget))
+				resolvedBase := path.Base(resolvedSlash)
+				for _, glob := range cfg.BlockedGlobs {
+					if matchPathGlob(resolvedSlash, resolvedBase, glob) {
+						report.Violations = append(report.Violations,
+							fmt.Sprintf("resolved path %q matched blocked glob %q", resolvedTarget, glob))
+					}
+				}
 			}
 		}
 	}
@@ -155,28 +181,49 @@ func (p *PathInspector) Inspect(rawPath string, cfg policy.PathGuardConfig) Path
 }
 
 // NewPathGuardFunc adapts PathInspector into policy.PathGuardFunc.
+// Inspects every present key from cfg.ArgKeys (or DefaultPathArgKeys) and fails
+// closed if no key is present or any present key is non-string/empty/invalid.
 func NewPathGuardFunc(insp *PathInspector) policy.PathGuardFunc {
 	if insp == nil {
 		insp = NewPathInspector()
 	}
 	return func(args map[string]any, cfg policy.PathGuardConfig) (bool, []string, error) {
-		rawPath, _, ok := ExtractPath(args, cfg.ArgKeys)
-		if !ok {
-			keys := cfg.ArgKeys
-			if len(keys) == 0 {
-				keys = DefaultPathArgKeys
+		keys := cfg.ArgKeys
+		if len(keys) == 0 {
+			keys = DefaultPathArgKeys
+		}
+		var (
+			found      int
+			violations []string
+		)
+		for _, k := range keys {
+			raw, exists := args[k]
+			if !exists {
+				continue
 			}
+			found++
+			s, isStr := raw.(string)
+			if !isStr || strings.TrimSpace(s) == "" {
+				violations = append(violations, fmt.Sprintf("path_guard key %q must be a non-empty string (fail-closed)", k))
+				continue
+			}
+			report := insp.Inspect(s, cfg)
+			if !report.Allowed {
+				violations = append(violations, report.Violations...)
+			}
+		}
+		if found == 0 {
 			return false, []string{
 				fmt.Sprintf("path_guard enabled but no non-empty path argument found in keys %v (fail-closed)", keys),
 			}, nil
 		}
-		report := insp.Inspect(rawPath, cfg)
-		return report.Allowed, report.Violations, nil
+		return len(violations) == 0, violations, nil
 	}
 }
 
 // resolveCanonicalPath returns an absolute cleaned path with symlinks resolved
 // for the path itself or its deepest existing ancestor directory.
+// Fails closed on dangling symlinks, symlink loops, or unexpected stat errors.
 func resolveCanonicalPath(raw string) (string, error) {
 	cleaned := filepath.Clean(raw)
 	abs, err := filepath.Abs(cleaned)
@@ -184,9 +231,16 @@ func resolveCanonicalPath(raw string) (string, error) {
 		return "", err
 	}
 
-	// If the path exists, resolve all symlinks directly.
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	// If the path exists and resolves cleanly, return its canonical target.
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
 		return filepath.Clean(resolved), nil
+	} else {
+		// Fail closed if abs itself exists (e.g., dangling symlink) or Lstat fails with a non-NotExist error.
+		if _, lErr := os.Lstat(abs); lErr == nil {
+			return "", fmt.Errorf("cannot resolve symlink target %q: %w", abs, evalErr)
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return "", fmt.Errorf("cannot inspect path %q: %w", abs, lErr)
+		}
 	}
 
 	// Otherwise walk upward to the nearest existing ancestor to catch symlinked parent dirs.
@@ -199,12 +253,17 @@ func resolveCanonicalPath(raw string) (string, error) {
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
-		if _, err := os.Lstat(cur); err == nil {
-			if resolvedAncestor, sErr := filepath.EvalSymlinks(cur); sErr == nil {
-				parts := append([]string{resolvedAncestor}, tail...)
-				return filepath.Clean(filepath.Join(parts...)), nil
+		_, lErr := os.Lstat(cur)
+		if lErr == nil {
+			resolvedAncestor, sErr := filepath.EvalSymlinks(cur)
+			if sErr != nil {
+				return "", fmt.Errorf("cannot resolve ancestor symlink %q: %w", cur, sErr)
 			}
-			return abs, nil
+			parts := append([]string{resolvedAncestor}, tail...)
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !errors.Is(lErr, os.ErrNotExist) {
+			return "", fmt.Errorf("cannot inspect ancestor %q: %w", cur, lErr)
 		}
 	}
 }
@@ -259,8 +318,12 @@ func matchPathGlob(cleanSlash, baseName, glob string) bool {
 		if ok, _ := path.Match(sub, lowerBase); ok {
 			return true
 		}
-		if ok, _ := path.Match(sub, strings.TrimPrefix(lowerPath, "/")); ok {
-			return true
+		trimmed := strings.TrimPrefix(lowerPath, "/")
+		segs := strings.Split(trimmed, "/")
+		for i := range segs {
+			if ok, _ := path.Match(sub, strings.Join(segs[i:], "/")); ok {
+				return true
+			}
 		}
 		return false
 	}
