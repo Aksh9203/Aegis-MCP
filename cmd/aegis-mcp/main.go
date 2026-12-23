@@ -253,7 +253,7 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 		)
 	}
 
-	if toolGuard.IsEnabled() {
+	if toolGuard.IsEnabled() || responseGuard.IsEnabled() || taintGuardCfg.Enabled || argGuardCfg.Enabled {
 		scanner, err := inspector.NewPoisoningScanner(inspector.PoisoningScannerConfig{
 			Mode:                 toolGuard.PoisoningMode,
 			MaxDescriptionLength: toolGuard.MaxDescriptionLength,
@@ -263,20 +263,25 @@ func buildSecurityPipeline(ctx context.Context, opts pipelineOptions) (*builtPip
 			logger.Error("failed to initialize poisoning scanner (fail-closed startup)", "error", err)
 			return nil, 1
 		}
-		pinner, err := inspector.NewPinner(inspector.PinnerConfig{
-			LockfilePath: toolGuard.Lockfile,
-			ServerName:   opts.serverName,
-			Mode:         toolGuard.PinningMode,
-		})
-		if err != nil {
-			runCleanups()
-			logger.Error("failed to initialize tool pinner (fail-closed startup)", "error", err)
-			return nil, 1
+		var pinner *inspector.Pinner
+		if toolGuard.IsEnabled() {
+			p, err := inspector.NewPinner(inspector.PinnerConfig{
+				LockfilePath: toolGuard.Lockfile,
+				ServerName:   opts.serverName,
+				Mode:         toolGuard.PinningMode,
+			})
+			if err != nil {
+				runCleanups()
+				logger.Error("failed to initialize tool pinner (fail-closed startup)", "error", err)
+				return nil, 1
+			}
+			pinner = p
+			activePinner = p
 		}
-		activePinner = pinner
 		inspectorMW, err := inspector.NewMiddleware(scanner, pinner, inspector.MiddlewareOptions{
 			ServerName:       opts.serverName,
 			DefaultSessionID: activeSessionID,
+			DisableToolGuard: !toolGuard.IsEnabled(),
 			ArgumentGuard:    argGuard,
 			ResponseGuard:    responseGuard,
 			TaintTracker:     taintTracker,

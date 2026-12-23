@@ -370,6 +370,11 @@ func (c *PolicyConfig) Validate() error {
 	if !c.ResponseGuard.Mode.IsValid() {
 		return fmt.Errorf("policy: invalid response_guard.mode %q (expected block, sanitize, or taint)", c.ResponseGuard.Mode)
 	}
+	if c.ResponseGuard.IsEnabled() && c.ResponseGuard.Mode == ResponseInjectionTaint {
+		if !c.TaintGuard.Enabled || !c.TaintGuard.ShouldTaintOnInjection() {
+			return fmt.Errorf("policy: response_guard.mode=taint requires taint_guard.enabled=true and taint_guard.taint_on_injection=true")
+		}
+	}
 	if strings.TrimSpace(string(c.TaintGuard.OnTaintedSink)) == "" {
 		c.TaintGuard.OnTaintedSink = ActionDeny
 	}
@@ -444,11 +449,21 @@ func (c *PolicyConfig) Validate() error {
 			if r.SQLGuard.MaxLimit < 0 {
 				return fmt.Errorf("policy: rule %q sql_guard.max_limit must be >= 0, got %d", r.ID, r.SQLGuard.MaxLimit)
 			}
+			for _, fnPat := range r.SQLGuard.BlockedFunctions {
+				if _, err := path.Match(fnPat, "probe"); err != nil {
+					return fmt.Errorf("policy: rule %q sql_guard invalid blocked_functions glob %q: %w", r.ID, fnPat, err)
+				}
+			}
 		}
 
 		if r.PathGuard != nil && r.PathGuard.Enabled {
 			if len(r.PathGuard.AllowedRoots) == 0 {
 				return fmt.Errorf("policy: rule %q path_guard enabled requires at least one allowed_roots entry", r.ID)
+			}
+			for _, root := range r.PathGuard.AllowedRoots {
+				if strings.TrimSpace(root) == "" {
+					return fmt.Errorf("policy: rule %q path_guard allowed_roots contains empty entry", r.ID)
+				}
 			}
 			for _, g := range r.PathGuard.BlockedGlobs {
 				if _, err := path.Match(strings.TrimPrefix(g, "**/"), "probe"); err != nil {

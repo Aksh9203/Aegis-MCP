@@ -18,6 +18,7 @@ import (
 type MiddlewareOptions struct {
 	ServerName       string
 	DefaultSessionID string
+	DisableToolGuard bool
 	ArgumentGuard    *ArgumentSchemaGuard
 	ResponseGuard    policy.ResponseGuardConfig
 	TaintTracker     *TaintTracker
@@ -35,6 +36,7 @@ type MiddlewareOptions struct {
 type Middleware struct {
 	scanner          *PoisoningScanner
 	pinner           *Pinner
+	disableToolGuard bool
 	argGuard         *ArgumentSchemaGuard
 	responseGuard    policy.ResponseGuardConfig
 	taintTracker     *TaintTracker
@@ -78,6 +80,7 @@ func NewMiddleware(scanner *PoisoningScanner, pinner *Pinner, opts MiddlewareOpt
 	return &Middleware{
 		scanner:          scanner,
 		pinner:           pinner,
+		disableToolGuard: opts.DisableToolGuard,
 		argGuard:         opts.ArgumentGuard,
 		responseGuard:    respGuard,
 		taintTracker:     opts.TaintTracker,
@@ -119,19 +122,21 @@ func (m *Middleware) OnClientMessage(_ context.Context, msg *protocol.Message) (
 		}), nil
 	}
 
-	if ok, reason := m.pinner.IsToolPinnedForCall(params.Name); !ok {
-		m.emit(SecurityEvent{
-			Type:     "unpinned_tool_call_blocked",
-			Severity: "high",
-			Server:   m.serverName,
-			ToolName: params.Name,
-			Action:   "block",
-			Reason:   reason,
-		})
-		return transport.DecisionDeny, protocol.NewToolPoisoningError(msg.ID, reason, map[string]any{
-			"tool":       params.Name,
-			"event_type": "unpinned_tool",
-		}), nil
+	if !m.disableToolGuard {
+		if ok, reason := m.pinner.IsToolPinnedForCall(params.Name); !ok {
+			m.emit(SecurityEvent{
+				Type:     "unpinned_tool_call_blocked",
+				Severity: "high",
+				Server:   m.serverName,
+				ToolName: params.Name,
+				Action:   "block",
+				Reason:   reason,
+			})
+			return transport.DecisionDeny, protocol.NewToolPoisoningError(msg.ID, reason, map[string]any{
+				"tool":       params.Name,
+				"event_type": "unpinned_tool",
+			}), nil
+		}
 	}
 
 	if m.argGuard != nil && m.argGuard.Enabled() {
@@ -182,14 +187,40 @@ func (m *Middleware) inspectToolsListResponse(msg *protocol.Message) (*protocol.
 
 	filtered := make([]protocol.ToolDefinition, 0, len(listRes.Tools))
 	for _, tool := range listRes.Tools {
-		// 1. Scan for tool poisoning FIRST so a poisoned tool is NEVER pinned via TOFU.
-		scan := m.scanner.Inspect(tool)
-		if scan.Poisoned {
-			switch m.scanner.Mode() {
-			case policy.PoisoningModeSanitize:
-				sanitized, sanErr := m.scanner.Sanitize(tool)
-				if sanErr != nil {
-					reason := fmt.Sprintf("tool %q blocked (sanitization failed): %v", tool.Name, sanErr)
+		if !m.disableToolGuard {
+			// 1. Scan for tool poisoning FIRST so a poisoned tool is NEVER pinned via TOFU.
+			scan := m.scanner.Inspect(tool)
+			if scan.Poisoned {
+				switch m.scanner.Mode() {
+				case policy.PoisoningModeSanitize:
+					sanitized, sanErr := m.scanner.Sanitize(tool)
+					if sanErr != nil {
+						reason := fmt.Sprintf("tool %q blocked (sanitization failed): %v", tool.Name, sanErr)
+						m.markBlocked(tool.Name, "tool_poisoning", reason)
+						m.emit(SecurityEvent{
+							Type:     "tool_poisoning",
+							Severity: "critical",
+							Server:   m.serverName,
+							ToolName: tool.Name,
+							Action:   "block",
+							Reason:   reason,
+							Findings: scan.Findings,
+						})
+						continue
+					}
+					m.emit(SecurityEvent{
+						Type:     "tool_poisoning",
+						Severity: "warning",
+						Server:   m.serverName,
+						ToolName: tool.Name,
+						Action:   "sanitize",
+						Reason:   fmt.Sprintf("sanitized %d poisoning finding(s) from tool %q", len(scan.Findings), tool.Name),
+						Findings: scan.Findings,
+					})
+					tool = sanitized
+
+				default: // PoisoningModeBlock (fail-closed default)
+					reason := fmt.Sprintf("tool %q blocked due to %d tool-poisoning finding(s)", tool.Name, len(scan.Findings))
 					m.markBlocked(tool.Name, "tool_poisoning", reason)
 					m.emit(SecurityEvent{
 						Type:     "tool_poisoning",
@@ -202,65 +233,53 @@ func (m *Middleware) inspectToolsListResponse(msg *protocol.Message) (*protocol.
 					})
 					continue
 				}
-				m.emit(SecurityEvent{
-					Type:     "tool_poisoning",
-					Severity: "warning",
-					Server:   m.serverName,
-					ToolName: tool.Name,
-					Action:   "sanitize",
-					Reason:   fmt.Sprintf("sanitized %d poisoning finding(s) from tool %q", len(scan.Findings), tool.Name),
-					Findings: scan.Findings,
-				})
-				tool = sanitized
+			}
 
-			default: // PoisoningModeBlock (fail-closed default)
-				reason := fmt.Sprintf("tool %q blocked due to %d tool-poisoning finding(s)", tool.Name, len(scan.Findings))
-				m.markBlocked(tool.Name, "tool_poisoning", reason)
+			// 2. Verify SHA-256 pin / detect rug pulls.
+			pinOutcome, pinErr := m.pinner.VerifyAndPin(tool)
+			if pinErr != nil || !pinOutcome.Allowed {
+				eventType := "pin_error"
+				severity := "critical"
+				reason := pinOutcome.Reason
+				if reason == "" && pinErr != nil {
+					reason = pinErr.Error()
+				}
+				if pinOutcome.RugPull {
+					eventType = "rug_pull"
+				} else if pinOutcome.Unpinned {
+					eventType = "unpinned_tool"
+					severity = "high"
+				}
+				m.markBlocked(tool.Name, eventType, reason)
 				m.emit(SecurityEvent{
-					Type:     "tool_poisoning",
-					Severity: "critical",
-					Server:   m.serverName,
-					ToolName: tool.Name,
-					Action:   "block",
-					Reason:   reason,
-					Findings: scan.Findings,
+					Type:         eventType,
+					Severity:     severity,
+					Server:       m.serverName,
+					ToolName:     tool.Name,
+					Action:       "block",
+					Reason:       reason,
+					ExpectedHash: pinOutcome.ExpectedHash,
+					ActualHash:   pinOutcome.ActualHash,
 				})
 				continue
 			}
 		}
 
-		// 2. Verify SHA-256 pin / detect rug pulls.
-		pinOutcome, pinErr := m.pinner.VerifyAndPin(tool)
-		if pinErr != nil || !pinOutcome.Allowed {
-			eventType := "pin_error"
-			severity := "critical"
-			reason := pinOutcome.Reason
-			if reason == "" && pinErr != nil {
-				reason = pinErr.Error()
+		// 3. Register verified InputSchema for strict argument validation (fail-closed on parse error).
+		if m.argGuard != nil && m.argGuard.Enabled() {
+			if regErr := m.argGuard.RegisterTool(tool); regErr != nil {
+				reason := fmt.Sprintf("tool %q blocked due to invalid inputSchema (fail-closed): %v", tool.Name, regErr)
+				m.markBlocked(tool.Name, "invalid_input_schema", reason)
+				m.emit(SecurityEvent{
+					Type:     "invalid_input_schema",
+					Severity: "high",
+					Server:   m.serverName,
+					ToolName: tool.Name,
+					Action:   "block",
+					Reason:   reason,
+				})
+				continue
 			}
-			if pinOutcome.RugPull {
-				eventType = "rug_pull"
-			} else if pinOutcome.Unpinned {
-				eventType = "unpinned_tool"
-				severity = "high"
-			}
-			m.markBlocked(tool.Name, eventType, reason)
-			m.emit(SecurityEvent{
-				Type:         eventType,
-				Severity:     severity,
-				Server:       m.serverName,
-				ToolName:     tool.Name,
-				Action:       "block",
-				Reason:       reason,
-				ExpectedHash: pinOutcome.ExpectedHash,
-				ActualHash:   pinOutcome.ActualHash,
-			})
-			continue
-		}
-
-		// 3. Register verified InputSchema for strict argument validation.
-		if m.argGuard != nil {
-			_ = m.argGuard.RegisterTool(tool)
 		}
 
 		filtered = append(filtered, tool)
@@ -342,16 +361,20 @@ func (m *Middleware) inspectToolCallResponse(ctx context.Context, origReq, msg *
 		return out, nil
 
 	case policy.ResponseInjectionTaint:
-		m.emit(SecurityEvent{
-			Type:     "response_prompt_injection",
-			Severity: "warning",
-			Server:   m.serverName,
-			ToolName: toolName,
-			Action:   "taint",
-			Reason:   fmt.Sprintf("detected %d indirect prompt-injection finding(s) in %q response; session tainted", len(findings), toolName),
-			Findings: findings,
-		})
-		return msg, nil
+		if m.taintTracker != nil && m.taintTracker.Enabled() && m.taintTracker.Config().ShouldTaintOnInjection() {
+			m.emit(SecurityEvent{
+				Type:     "response_prompt_injection",
+				Severity: "warning",
+				Server:   m.serverName,
+				ToolName: toolName,
+				Action:   "taint",
+				Reason:   fmt.Sprintf("detected %d indirect prompt-injection finding(s) in %q response; session tainted", len(findings), toolName),
+				Findings: findings,
+			})
+			return msg, nil
+		}
+		// Fail closed if taint_guard cannot actually taint the session.
+		fallthrough
 
 	default: // ResponseInjectionBlock (fail-closed default)
 		reason := fmt.Sprintf("blocked indirect prompt injection in %q response (%d finding(s), first: %s)", toolName, len(findings), findings[0].Rule)
